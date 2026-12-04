@@ -1,5 +1,8 @@
 # Core and offline demo use the standard library only.
 pytest>=7
+# The HTTP API (tests skip it without these):
+fastapi<0.130
+httpx<0.29
 # Live mode and Slack deployment:
 # anthropic>=1,<2
 # slack_bolt>=1.18

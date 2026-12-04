@@ -1,10 +1,10 @@
-# Lantern: company knowledge in Slack, with permissions that hold
+# Lantern: an AI knowledge assistant for staff in Slack and customers on your website
 
-Lantern answers staff questions in Slack from the company's own Confluence, Google Drive and Notion pages. It cites the page every answer comes from and searches only what the person asking may read. In a channel it uses only what every member may read, and answers privately when it needs more. When a page exists but isn't yours, it says who owns it without revealing what's in it. When nothing is written down, it asks the right owner and turns their reply into an answer the next person gets. A model phrases the answers, and code checks every citation and number before anyone sees them.
+Lantern answers staff questions in Slack from the company's own Confluence, Google Drive and Notion pages, and answers customers in a website chat from the public help center, handing them to a person with a Zendesk ticket when it should. It cites the page every answer comes from and searches only what the person asking may read. In a channel it uses only what every member may read, and answers privately when it needs more. When a page exists but isn't yours, it says who owns it without revealing what's in it. When nothing is written down, it asks the right owner and turns their reply into an answer the next person gets. A model phrases the answers, and code checks every citation and number before anyone sees them.
 
 **Live demo: https://sibrahimpa1.github.io/slack-kb/**
 
-The demo runs a made-up 140-person company, Fernhill, with six people, three channels and pages from three sources. Switch who you are on the left and ask the same question again.
+The demo runs a made-up 140-person company, Fernhill, with six people, three channels and pages from three sources, plus the website of its product, Fernhill Dispatch, with a help center and a support inbox. Switch who you are on the left and ask the same question again, or open **Website chat** and ask as a customer.
 
 ![A channel where Lantern answers in public, privately, or routes the question to an owner](docs/screenshots/channel.png)
 
@@ -19,6 +19,32 @@ The demo runs a made-up 140-person company, Fernhill, with six people, three cha
 - **Page reviews.** Pages past their review date, and pages someone flags as outdated, become review tasks for their owner. Answers from them carry a note.
 - **Admin console.** Sources and sync, a who-can-read-what matrix (admins can simulate a sharing change at the source), answer settings and the audit log. The log records every question, the pages used and how many were withheld. Storing the question wording can be switched off.
 - **Slack app.** It verifies Slack request signatures (v0 HMAC, 5-minute replay window) and handles `app_mention` with threaded replies, DMs and the `/ask` slash command. Feedback buttons use Block Kit. Slack's retries are de-duplicated by event id, and bot and unknown users are ignored.
+
+## For customers: the website chat
+
+- **A separate index.** Customers are answered from published help-center articles only (Zendesk Guide in production). Internal pages are never in that index, so no wording of a question can reach them; a test asks the chat the exact text of every internal page.
+- **Personal data out first.** Email addresses, card numbers and phone numbers are removed before a message is searched, stored, logged or sent to a model.
+- **Code decides when a person takes over.** Asked for a person; refund, cancellation or complaint (marked urgent and posted to Slack); anything about their own account, which the assistant can't see; or no answer in the help center. Prompt injection is refused.
+- **One ticket per conversation.** The handover becomes a Zendesk ticket with the redacted transcript, the reason, the priority and the articles that may help. The conversation id is the idempotency key, so a retry after an outage or a second handover adds to the same ticket.
+- **Gaps grow the help center.** A question the help center can't answer goes to the support lead as a gap.
+
+## The service
+
+`lantern/service.py` runs it all as one service: SQLite storage (Postgres-ready), background jobs with retries, backoff and idempotency keys, roles checked on every action, an append-only audit log with a hash chain, adapters for Confluence, Google Drive, Notion, Zendesk Guide, Zendesk Support, Slack and Claude (mocks in the demo, live clients from environment variables), structured JSON logs and an HTTP API (`lantern/api.py`, FastAPI):
+
+```
+source.sync (Confluence, Drive, Notion, Zendesk Guide) -> index.rebuild
+Slack question -> answer or gap -> gap.notify (Slack DM to the owner)
+website chat -> answer, or handoff -> ticket.create (Zendesk) -> slack.post (urgent only)
+```
+
+The **Operations** view in the demo shows a recorded morning of it: a Notion rate limit and a Zendesk outage that recover, an urgent ticket posted to a Slack channel that didn't exist (parked, the setting fixed, posted again), a refused settings change, the audit chain verified and a tamper drill.
+
+```bash
+docker compose up            # the API on http://localhost:8000/docs, SQLite in ./var
+curl -X POST localhost:8000/api/chat/W-1 -H 'content-type: application/json' -d '{"message":"What is the API rate limit?"}'
+curl localhost:8000/api/tickets -H 'X-User: sam'
+```
 
 ## Run it
 
@@ -45,6 +71,8 @@ Live mode: set `ANTHROPIC_API_KEY` and `LANTERN_LIVE=1` (see `.env.example`) to 
 | Slack | `lantern/slack_app.py` | Signing, event routing, de-duplication, Block Kit replies, the slash command, buttons, the Bolt adapter. |
 | Connectors | `lantern/connectors.py` | Maps each source's native sharing to directory groups. Principals it can't map are dropped (fails closed). |
 | Evals | `lantern/evals.py` | The question set in `cases.py`, plus a leak sweep. The sweep asks every person the exact wording of every page they may not read and fails on any canary phrase, any hidden page title, or any answer from a page they can't read. |
+| Customers | `lantern/support.py` | The help-center index, redaction, handover rules, the ticket an agent gets. `web/support.js` ports the rules for the live chat and `tests/test_parity.py` requires the same decisions. |
+| Service | `lantern/service.py`, `lantern/api.py`, `lantern/platform/` | Storage, jobs, roles, audit log, adapters, logs and the HTTP API. |
 | Demo | `web/`, `lantern/site.py` | The static demo. `web/engine.js` is a port of the engine for free-text questions, and `tests/test_parity.py` runs it under node and requires identical decisions. |
 
 CI runs the tests, the evals and the offline demo on Python 3.9 and 3.12. It also checks that the committed demo page matches what the code builds.

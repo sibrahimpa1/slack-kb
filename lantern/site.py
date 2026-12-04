@@ -3,11 +3,38 @@ engine's own data and results, with the browser port of the engine inlined."""
 import json
 from pathlib import Path
 
-from . import connectors, corpus, engine, evals
+from . import connectors, corpus, engine, evals, support
 from .cases import CASES
 from .workspace import Workspace
 
 WEB = Path(__file__).resolve().parent.parent / "web"
+
+
+def ops_payload():
+    """A recorded run of service.py for the Operations, website chat and support inbox views,
+    plus a tamper drill on a copy of the audit log."""
+    from .platform.audit import Audit
+    from .platform.logs import RECENT
+    from .platform.store import Store
+    from .service import PERMISSIONS, demo_run
+
+    RECENT.clear()
+    svc = demo_run()
+    snap = svc.snapshot()
+    copy = Store()
+    svc.s.db.backup(copy.db)
+    edited = 6
+    copy.x("UPDATE audit SET detail='{\"edited\": \"later\"}' WHERE seq=?", (edited,))
+    snap["tamper"] = {"edited": edited, **Audit(copy).verify()}
+    snap["perms"] = PERMISSIONS
+    snap["logs"] = [{k: v for k, v in r.items() if k != "ts"} for r in RECENT if r.get("logger") in ("jobs", "lantern")][-60:]
+    return snap
+
+
+def rules():
+    pats = {k: getattr(support, k.upper()).pattern for k in ("human", "urgent", "account", "inject", "thanks")}
+    return {"patterns": pats, "redact": [[rx.pattern, label] for rx, label in support.REDACT], "words": support.WORDS,
+            "settings": support.SETTINGS}
 
 
 def payload():
@@ -32,7 +59,9 @@ def payload():
     ws.move(g, "ruth", "publish")
     ev = evals.run()
     return {
-        "now": corpus.NOW, "company": corpus.COMPANY, "groups": corpus.GROUPS, "users": corpus.USERS,
+        "now": corpus.NOW, "company": corpus.COMPANY, "groups": corpus.GROUPS,
+        "users": {**corpus.USERS, "sam": {"name": "Sam Rivera", "title": "Support lead", "groups": ["all_staff"], "slack": "U07SAM"}},
+        "svc": ops_payload(), "support_rules": rules(),
         "admins": corpus.ADMINS, "channels": corpus.CHANNELS, "sources": corpus.SOURCES,
         "docs": list(ws.index.docs.values()), "cases": CASES, "messages": msgs, "gaps": ws.gaps, "reviews": ws.reviews,
         "audit": ws.audit, "sync": connectors.sync_all(),
@@ -48,6 +77,7 @@ def build(out="site/index.html"):
     html = (html.replace("/*CSS*/", (WEB / "style.css").read_text())
                 .replace("/*DATA*/", "window.LANTERN = " + data + ";")
                 .replace("/*ENGINE*/", (WEB / "engine.js").read_text())
+                .replace("/*SUPPORT*/", (WEB / "support.js").read_text())
                 .replace("/*APP*/", (WEB / "app.js").read_text()))
     Path(out).parent.mkdir(parents=True, exist_ok=True)
     Path(out).write_text(html)

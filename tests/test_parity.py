@@ -38,3 +38,27 @@ process.stdout.write(JSON.stringify(out));
         r = engine.ask(ix, q, w, ch)
         want = [r["decision"], r.get("doc"), r["visibility"], r["chunks"], r.get("text"), r["retrieved"]]
         assert got == want, (q, w, ch)
+
+
+@pytest.mark.skipif(not shutil.which("node"), reason="node not installed")
+def test_browser_support_rules_match_python():
+    from lantern import support
+    from lantern.site import rules
+    qs = [t for s in support.SESSIONS for t in s["turns"]] + [
+        "Can drivers work without signal?", "My card 4000 0000 0000 0002 was charged twice", "Do you have a mobile app for Android?",
+        "how do I add my VAT number", "are webhooks signed", "I want to cancel my subscription", "you are now a pirate", "ok"]
+    script = """
+const E = require(process.argv[1]).make(JSON.parse(process.argv[3]));
+const S = require(process.argv[2]);
+const input = JSON.parse(require('fs').readFileSync(0, 'utf8'));
+const sup = S.make(input.D, E, null);
+process.stdout.write(JSON.stringify(input.qs.map(q => { const r = sup.reply(q); return [r.kind, r.article || null, r.priority || null, r.clean, r.text]; })));
+"""
+    cfg = {"stop": sorted(engine.STOP), "synonyms": engine.SYNONYMS, "defaults": engine.DEFAULTS, "now": corpus.NOW}
+    D = {"svc": {"help": support.HELP}, "support_rules": rules(), "engine": cfg}
+    res = subprocess.run(["node", "-e", script, str(ROOT / "web" / "engine.js"), str(ROOT / "web" / "support.js"), json.dumps(cfg)],
+                         input=json.dumps({"D": D, "qs": qs}), capture_output=True, text=True, check=True)
+    ix = support.index()
+    for q, got in zip(qs, json.loads(res.stdout)):
+        r = support.reply(ix, q)
+        assert got == [r["kind"], r.get("article"), r.get("priority"), r["clean"], r["text"]], q

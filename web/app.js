@@ -4,7 +4,7 @@
   var E = window.LanternEngine.make(D.engine);
   var ix = new E.Index(JSON.parse(JSON.stringify(D.docs)));
   var U = D.users, CH = D.channels, G = D.groups;
-  var COLORS = { maya: "#2f6f8a", jonas: "#7a4fa0", ruth: "#b0532e", dev: "#3f7d4f", ana: "#9a6b12", leo: "#33465f" };
+  var COLORS = { maya: "#2f6f8a", jonas: "#7a4fa0", ruth: "#b0532e", dev: "#3f7d4f", ana: "#9a6b12", leo: "#33465f", sam: "#8a3f6a" };
   var SRC_COLORS = { confluence: "#2f5f8a", drive: "#2e7a4d", notion: "#55514a", lantern: "#e9952b" };
 
   var S = {
@@ -115,7 +115,7 @@
   // ---------- views ----------
   function sidebar() {
     var me = S.as, h = "";
-    h += '<div class="ws"><div class="logo"></div><div><b>' + esc(D.company) + '</b><small>Lantern for Slack</small></div></div>';
+    h += '<div class="ws"><div class="logo"></div><div><b>' + esc(D.company) + '</b><small>Lantern · staff and customers</small></div></div>';
     h += '<div class="as"><label for="as">Viewing as</label><select id="as">' + Object.keys(U).map(function (k) {
       return '<option value="' + k + '"' + (k === me ? " selected" : "") + ">" + esc(U[k].name) + " · " + esc(U[k].title) + "</option>";
     }).join("") + '</select><div class="who">' + av(me) + "<span>" + U[me].groups.map(function (g) { return esc(G[g]); }).join(", ") + (isAdmin(me) ? " · knowledge admin" : "") + "</span></div></div>";
@@ -129,6 +129,11 @@
     var desk = [["gaps", "Knowledge gaps", mine], ["sources", "Sources and sync"], ["access", "Who can read what"], ["evals", "Evals"], ["settings", "Answer settings"], ["audit", "Audit log"]];
     h += "<h4>Knowledge desk</h4>" + desk.map(function (d) {
       var on = S.main === d[0] || (d[0] === "gaps" && S.main.indexOf("gap/") === 0);
+      return '<a href="#' + d[0] + '" class="' + (on ? "on" : "") + '"><span class="hash">›</span>' + d[1] + (d[2] ? '<span class="badge">' + d[2] + "</span>" : "") + "</a>";
+    }).join("");
+    var sup = [["support", "Website chat", 0], ["tickets", "Support inbox", SUP.open()], ["ops", "Operations", 0]];
+    h += "<h4>Customers and operations</h4>" + sup.map(function (d) {
+      var on = S.main.split("/")[0] === d[0];
       return '<a href="#' + d[0] + '" class="' + (on ? "on" : "") + '"><span class="hash">›</span>' + d[1] + (d[2] ? '<span class="badge">' + d[2] + "</span>" : "") + "</a>";
     }).join("");
     h += '</nav><div class="keys"><kbd>⌘K</kbd> jump · <kbd>/</kbd> ask · <kbd>Esc</kbd> close</div>';
@@ -356,6 +361,9 @@
     if (p[0] === "evals") return evalsView();
     if (p[0] === "settings") return settingsView();
     if (p[0] === "audit") return auditView();
+    if (p[0] === "support") return SUP.support(p[1]);
+    if (p[0] === "tickets") return SUP.tickets(p[1]);
+    if (p[0] === "ops") return SUP.ops(p[1]);
     return dmView();
   }
 
@@ -374,7 +382,7 @@
   function items() {
     var out = Object.keys(CH).map(function (c) { return ["#" + c, "channel", "#c/" + c]; });
     out.push(["Lantern", "direct message", "#dm"]);
-    [["Knowledge gaps", "gaps"], ["Sources and sync", "sources"], ["Who can read what", "access"], ["Evals", "evals"], ["Answer settings", "settings"], ["Audit log", "audit"]].forEach(function (x) { out.push([x[0], "desk", "#" + x[1]]); });
+    [["Knowledge gaps", "gaps"], ["Sources and sync", "sources"], ["Who can read what", "access"], ["Evals", "evals"], ["Answer settings", "settings"], ["Audit log", "audit"], ["Website chat", "support"], ["Support inbox", "tickets"], ["Operations", "ops"]].forEach(function (x) { out.push([x[0], "desk", "#" + x[1]]); });
     ix.order.forEach(function (id) { if (canRead(S.as, id)) out.push([ix.docs[id].title, srcName(ix.docs[id].source), "#doc/" + id]); });
     return out;
   }
@@ -457,6 +465,7 @@
     parse(); render();
   });
 
+  var SUP = window.LanternSupport.make(D, E, { S: S, esc: esc, render: function () { render(); }, go: go, toast: toast });
   parse();
   if (location.hash.indexOf("#doc/") === 0 && !S.main) S.main = "dm";
   render();
