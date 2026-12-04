@@ -91,6 +91,8 @@ CI runs the tests, the evals and the offline demo on Python 3.9 and 3.12. It als
 |---|---|
 | ![Private answer and restricted page](docs/screenshots/dm.png) | ![Knowledge gaps board](docs/screenshots/gaps.png) |
 | ![Who can read what](docs/screenshots/access.png) | ![Evals](docs/screenshots/evals.png) |
+| ![Website chat: a refund handed to a person, card number removed](docs/screenshots/chat.png) | ![Support inbox: the ticket with the redacted transcript](docs/screenshots/inbox.png) |
+| ![Operations: jobs, retries and idempotency keys](docs/screenshots/operations.png) | |
 
 ## License
 
