@@ -484,7 +484,7 @@ class Service:
         bad = [e for e in events if e not in EVENTS]
         if bad or not events:
             raise ValueError(f"unknown events {bad}; choose from {list(EVENTS)}")
-        secret = "whsec_" + __import__("secrets").token_urlsafe(18)
+        secret = "whsec_" + self.keys.token(18)
         cur = self.s.x("INSERT INTO subscriptions (url, events, secret, created_by, created_at) VALUES (?,?,?,?,?)",
                        (url, json.dumps(sorted(events)), secret, who, self.s.clock()))
         self.audit.record(who, "webhook.subscribed", f"subscription:{cur.lastrowid}", {"url": url, "events": sorted(events)})
@@ -647,6 +647,10 @@ def demo_run(path=":memory:"):
     logs.setup()
     clock = [1795507200.0]  # 2026-11-24 08:00 UTC
     svc = Service(Store(path, clock=lambda: clock[0]))
+    import base64
+    import random
+    rnd = random.Random(7)  # the recorded demo is rebuilt in CI and must come out the same
+    svc.keys.token = lambda n: base64.urlsafe_b64encode(bytes(rnd.randrange(256) for _ in range(n))).rstrip(b"=").decode()
     tick = lambda s: clock.__setitem__(0, clock[0] + s)  # noqa: E731
     svc.adapters["notion"].fail_next(1, ConnectionError("Notion 429: rate limited"))
     svc.adapters["zendesk"].fail_next(2, ConnectionError("Zendesk 503: service unavailable"))

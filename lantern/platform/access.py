@@ -16,12 +16,13 @@ def _h(key):
 
 
 class ApiKeys:
-    def __init__(self, store, roles):
+    def __init__(self, store, roles, token=None):
         self.s, self.roles = store, roles
+        self.token = token or secrets.token_urlsafe  # the recorded demo passes a seeded one
 
     def create(self, user_id, label, created_by):
         self.roles.user(user_id)  # unknown users can't get keys
-        key = "lk_" + secrets.token_urlsafe(24)
+        key = "lk_" + self.token(24)
         cur = self.s.x("INSERT INTO api_keys (prefix, hash, user_id, label, created_by, created_at) VALUES (?,?,?,?,?,?)",
                        (key[:7], _h(key), user_id, label, created_by, self.s.clock()))
         return {"id": cur.lastrowid, "key": key, "user": user_id, "label": label}
