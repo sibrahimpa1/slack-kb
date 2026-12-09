@@ -131,13 +131,13 @@ class Service:
         self.ws = Workspace()
         self.help = support.index()
         self.keys = ApiKeys(self.s, self.roles)
-        self.limits = RateLimit(self.s.clock, per_minute=int(os.environ.get("LANTERN_RATE_PER_MINUTE", "120")))
+        self.limits = RateLimit(self.s.clock, per_minute=int(os.environ.get("LANTERN_RATE_PER_MINUTE") or 120))
         self.chat_limits = RateLimit(self.s.clock, per_minute=int(self.s.setting("chat_per_minute") or DEFAULT_SETTINGS["chat_per_minute"]))
         self.webhooks = Webhooks(self.s, {
-            "zendesk": os.environ.get("ZENDESK_WEBHOOK_SECRET", "dev-zendesk-secret"),
-            "lantern": os.environ.get("LANTERN_WEBHOOK_SECRET", "dev-webhook-secret"),
+            "zendesk": os.environ.get("ZENDESK_WEBHOOK_SECRET") or "dev-zendesk-secret",
+            "lantern": os.environ.get("LANTERN_WEBHOOK_SECRET") or "dev-webhook-secret",
         }, schemes={"zendesk": "zendesk"})
-        self.slack_secret = os.environ.get("SLACK_SIGNING_SECRET", "dev-slack-secret")
+        self.slack_secret = os.environ.get("SLACK_SIGNING_SECRET") or "dev-slack-secret"
         self.allow_user_header = os.environ.get("LANTERN_AUTH", "dev") != "keys"
         self.adapters = {
             "confluence": Mock("Confluence (HR, ENG, SALES)"), "drive": Mock("Google Drive (Finance, People, Leadership)"),

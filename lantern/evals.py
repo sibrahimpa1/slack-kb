@@ -5,8 +5,8 @@ are not allowed to read (the strongest way to pull it out) and fails if any
 reply carries a canary phrase from a restricted document, or names a document
 that is not meant to be discoverable.
 """
-from . import corpus, engine
-from .cases import CASES
+from . import corpus, engine, insights
+from .cases import CASES, HEALTH_CASES, MERGE_CASES
 from .workspace import Workspace
 
 
@@ -45,6 +45,15 @@ def run():
                 if m["decision"] == "answer" and m["doc"] == d["id"]:
                     leaks.append({"who": who, "doc": d["id"], "kind": "answered"})
 
+    merge_wrong = [{"a": a, "b": b, "want": want, "score": insights.similar(a, b)} for a, b, want in MERGE_CASES
+                   if (insights.similar(a, b) >= insights.MERGE_AT) != want]
+    docs = {d["id"]: d for d in corpus.DOCS}
+    health_wrong = []
+    for name, reactions, want in HEALTH_CASES:
+        rows_h = insights.page_health([{"id": "M-1", "question": name, "chunks": ["D-01#1"], "feedback": reactions}], docs)
+        if rows_h[0]["flagged"] != want:
+            health_wrong.append(name)
+
     drafts = [r for r in rows if r["draft"]]
     return {
         "cases": rows,
@@ -54,6 +63,8 @@ def run():
         "abstained_right": sum(1 for r in rows if r["expect"] != "answer" and r["pass"]),
         "abstain_cases": sum(1 for r in rows if r["expect"] != "answer"),
         "probes": probes, "leaks": leaks,
+        "merge": {"right": len(MERGE_CASES) - len(merge_wrong), "total": len(MERGE_CASES), "wrong": merge_wrong},
+        "health": {"right": len(HEALTH_CASES) - len(health_wrong), "total": len(HEALTH_CASES), "wrong": health_wrong},
         "drafts_accepted": sum(1 for r in drafts if r["draft"]["status"] == "accepted"),
         "drafts_rejected": [{"id": r["id"], "reason": r["draft"]["reason"]} for r in drafts if r["draft"]["status"] == "rejected"],
     }

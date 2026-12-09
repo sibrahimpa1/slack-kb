@@ -10,6 +10,8 @@ from . import corpus, engine
 
 MERGE_AT = 0.5      # Jaccard overlap of question words to join an open gap
 MIN_SHARED = 2      # ...and at least this many words in common, so short questions don't collide
+# Words that appear in many workplace questions count half: "company pension scheme" is not "company car scheme".
+WEAK = {"company", "scheme", "office", "policy", "work", "team", "staff", "allowed", "new", "need", "use", "way"}
 OPEN_GAP = ("open", "assigned", "answered")
 
 HEALTH = {
@@ -23,12 +25,14 @@ def terms(question):
 
 
 def similar(a, b):
-    """Overlap of two questions after stop words, synonyms and stemming (0..1), or 0 when too few words match."""
+    """Weighted overlap of two questions after stop words, synonyms and stemming (0..1). 0 when fewer than
+    MIN_SHARED words match or when every shared word is a weak one."""
     ta, tb = terms(a), terms(b)
     shared = ta & tb
-    if len(shared) < MIN_SHARED:
+    if len(shared) < MIN_SHARED or not (shared - WEAK):
         return 0.0
-    return round(len(shared) / len(ta | tb), 3)
+    w = lambda ts: sum(0.5 if t in WEAK else 1.0 for t in ts)  # noqa: E731
+    return round(w(shared) / w(ta | tb), 3)
 
 
 def match_gap(gaps, question):

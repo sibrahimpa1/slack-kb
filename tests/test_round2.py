@@ -248,3 +248,14 @@ def test_api_signed_webhooks(client):
     zh = {"X-Zendesk-Webhook-Signature-Timestamp": zts, "X-Zendesk-Webhook-Signature": sign_zendesk(svc.webhooks.secrets["zendesk"], zts, ev)}
     assert c.post("/api/webhooks/zendesk", content=ev, headers=zh).json()["outcome"] == "accepted"
     assert c.post("/api/webhooks/zendesk", content=ev, headers=dict(zh, **{"X-Zendesk-Webhook-Signature": "AAAA"})).status_code == 401
+
+
+def test_worker_schedule_runs_each_piece_once_per_period():
+    svc, clock = clocked(start=1764576000.0)  # Monday 2026-12-01 08:00 UTC: digest day and hour
+    first = svc.schedule()
+    second = svc.schedule()
+    assert not first["health"]["duplicate"] and second["health"]["duplicate"]
+    assert not first["digest"]["duplicate"] and second["digest"]["duplicate"]
+    assert all(j["duplicate"] for j in second["sync"])
+    clock[0] += 31 * 60  # the next sync period
+    assert not any(j["duplicate"] for j in svc.schedule()["sync"])

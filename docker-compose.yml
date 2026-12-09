@@ -1,6 +1,25 @@
+# One command: docker compose up. The API and the worker share one SQLite file on a volume.
+# For Postgres, point the store at it (the migrations in lantern/platform/store.py run unchanged with the noted types).
+x-env: &env
+  LANTERN_DB: /data/lantern.db
+  LANTERN_AUTH: "${LANTERN_AUTH:-dev}"                 # "keys": only X-API-Key is accepted
+  PRODUCT_LIVE: "${PRODUCT_LIVE:-0}"
+  ANTHROPIC_API_KEY: "${ANTHROPIC_API_KEY:-}"
+  SLACK_BOT_TOKEN: "${SLACK_BOT_TOKEN:-}"
+  SLACK_SIGNING_SECRET: "${SLACK_SIGNING_SECRET:-}"
+  ZENDESK_WEBHOOK_SECRET: "${ZENDESK_WEBHOOK_SECRET:-}"
+  LANTERN_WEBHOOK_SECRET: "${LANTERN_WEBHOOK_SECRET:-}"
 services:
-  lantern:
+  api:
     build: .
     ports: ["8000:8000"]
-    env_file: [.env.example]
-    volumes: ["./var:/app/var"]
+    volumes: ["lantern-data:/data"]
+    environment: *env
+  worker:
+    build: .
+    command: ["python", "-m", "lantern", "worker"]
+    volumes: ["lantern-data:/data"]
+    environment: *env
+    depends_on: [api]
+volumes:
+  lantern-data:

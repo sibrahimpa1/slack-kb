@@ -44,3 +44,28 @@ CASES = [
     # Old policy still in the drive: the current one must win
     {"id": "Q-30", "who": "jonas", "where": None, "q": "What is the daily allowance for meals on business travel?", "expect": "answer", "doc": "D-01"},
 ]
+
+# Two questions: should the second join the first one's open gap? Used by the evals (insights.similar).
+MERGE_CASES = [
+    ("Can I bring my dog to the office?", "Are dogs allowed in the office?", True),
+    ("Can I bring my dog to the office?", "Can I bring my dog to work?", True),
+    ("Is there a company car scheme?", "Do we get company cars?", True),
+    ("Is there a company car scheme?", "Is there a company car scheme for sales?", True),
+    ("What is the wifi password for guests?", "What is the guest wifi password?", True),
+    ("Is there an on-premise version of Dispatch?", "Can we host Dispatch on-premise?", True),
+    ("Can I bring my dog to the office?", "Can I bring my partner to the office party?", False),
+    ("Is there a company car scheme?", "Is there a company pension scheme?", False),
+    ("What is the wifi password for guests?", "What is the VPN password policy?", False),
+    ("Who approves a discount above 20%?", "Who approves a new laptop?", False),
+    ("Are dogs allowed in the office?", "Are visitors allowed in the server room?", False),
+    ("Is there a company car scheme?", "Can I park my car at the office?", False),
+]
+
+# Planted reactions on a page, and whether page health must flag it.
+HEALTH_CASES = [
+    ("three of three bad", [("a", "not_helpful"), ("b", "outdated"), ("c", "not_helpful")], True),
+    ("half bad", [("a", "not_helpful"), ("b", "helpful")], True),
+    ("one bad, not enough to judge", [("a", "not_helpful")], False),
+    ("mostly helpful", [("a", "helpful"), ("b", "helpful"), ("c", "not_helpful")], False),
+    ("no reactions", [], False),
+]

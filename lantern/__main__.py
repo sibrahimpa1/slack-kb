@@ -1,4 +1,4 @@
-"""python -m lantern demo | ask "<question>" --as maya [--in eng-help] | eval | site"""
+"""python -m lantern demo | ask "<question>" --as maya [--in eng-help] | eval | site | worker [--once]"""
 import argparse
 import json
 import sys
@@ -36,7 +36,34 @@ def demo():
     r = evals.run()
     print(f"\nEvals: {r['passed']}/{r['total']} questions behave as expected; leak sweep: {r['probes']} probes, {len(r['leaks'])} leaks;"
           f" model drafts rejected by code: {len(r['drafts_rejected'])}.")
-    return 0 if r["passed"] == r["total"] and not r["leaks"] else 1
+    print(f"Gap merging: {r['merge']['right']}/{r['merge']['total']} question pairs right; page health: {r['health']['right']}/{r['health']['total']} planted pages right.")
+    return 0 if ok(r) else 1
+
+
+def ok(r):
+    return r["passed"] == r["total"] and not r["leaks"] and not r["merge"]["wrong"] and not r["health"]["wrong"]
+
+
+def worker(once=False, interval=5.0):
+    """Runs next to the API on the same database: every pass asks the schedule what is due (source sync every
+    sync_every_minutes, page health once a day, the digest once a week) and runs due jobs. The idempotency keys
+    make each piece run once per period however often the worker asks."""
+    import os
+    import time
+
+    from .platform import logs
+    from .platform.store import Store
+    from .service import Service
+
+    logs.setup(stream=sys.stdout)
+    svc = Service(Store(os.environ.get("LANTERN_DB", "var/lantern.db")))
+    while True:
+        svc.schedule()
+        ran = svc.jobs.run_due()
+        if once:
+            print(json.dumps({"ran": len(ran), "jobs": svc.jobs.counts()}))
+            return 0
+        time.sleep(interval)
 
 
 def main(argv=None):
@@ -48,6 +75,9 @@ def main(argv=None):
     a.add_argument("--as", dest="who", default="maya", choices=sorted(corpus.USERS))
     a.add_argument("--in", dest="channel", choices=sorted(corpus.CHANNELS))
     sub.add_parser("eval")
+    w = sub.add_parser("worker")
+    w.add_argument("--once", action="store_true", help="one pass, then exit")
+    w.add_argument("--interval", type=float, default=5.0, help="seconds between passes")
     s = sub.add_parser("site")
     s.add_argument("--out", default="site/index.html")
     args = p.parse_args(argv)
@@ -60,7 +90,9 @@ def main(argv=None):
     if args.cmd == "eval":
         r = evals.run()
         print(json.dumps({k: v for k, v in r.items() if k != "cases"}, indent=2))
-        return 0 if r["passed"] == r["total"] and not r["leaks"] else 1
+        return 0 if ok(r) else 1
+    if args.cmd == "worker":
+        return worker(args.once, args.interval)
     if args.cmd == "site":
         site.build(args.out)
         print(f"wrote {args.out}")
