@@ -106,7 +106,8 @@ CI runs the tests, the evals, the offline demo and one worker pass on a fresh da
 | ![Private answer and restricted page](docs/screenshots/dm.png) | ![Knowledge gaps board](docs/screenshots/gaps.png) |
 | ![Who can read what](docs/screenshots/access.png) | ![Evals](docs/screenshots/evals.png) |
 | ![Website chat: a refund handed to a person, card number removed](docs/screenshots/chat.png) | ![Support inbox: the ticket with the redacted transcript](docs/screenshots/inbox.png) |
-| ![Operations: jobs, retries and idempotency keys](docs/screenshots/operations.png) | |
+| ![Operations: jobs, retries and idempotency keys](docs/screenshots/operations.png) | ![Webhooks: signed events in and out, replays refused, a retried delivery](docs/screenshots/webhooks.png) |
+| ![Demand: gaps ranked by people waiting, page health and the Monday digest](docs/screenshots/demand.png) | |
 
 ## License
 
