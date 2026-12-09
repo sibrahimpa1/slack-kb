@@ -4,7 +4,7 @@ Lantern answers staff questions in Slack from the company's own Confluence, Goog
 
 **Live demo: https://sibrahimpa1.github.io/slack-kb/**
 
-The demo runs a made-up 140-person company, Fernhill, with six people, three channels and pages from three sources, plus the website of its product, Fernhill Dispatch, with a help center and a support inbox. Switch who you are on the left and ask the same question again, or open **Website chat** and ask as a customer.
+The demo runs a made-up 140-person company, Fernhill, with six people, three channels and pages from three sources, plus the website of its product, Fernhill Dispatch, with a help center and a support inbox. A short guide opens on the first visit and walks through it. Switch who you are on the left and ask the same question again, open **Demand** to see what people are waiting for, or open **Website chat** and ask as a customer.
 
 ![A channel where Lantern answers in public, privately, or routes the question to an owner](docs/screenshots/channel.png)
 
@@ -16,6 +16,9 @@ The demo runs a made-up 140-person company, Fernhill, with six people, three cha
 - **Current policy over the archived one.** Old versions rank lower and can never be the only source. The reply says an older version exists.
 - **Checked model drafts.** Claude drafts the reply from the retrieved passages. Code rejects the draft if it cites a passage the reader wasn't given, cites an archived version, or states a number that isn't in the cited text. The reader then gets the passage as written, and the rejection is logged.
 - **Knowledge gaps.** Unanswered questions and "not helpful" replies go to an owner. The owner writes the answer and chooses who may read it, and publishing makes it a source Lantern cites. The flow is open → assigned → answered → published, or dismissed, with role checks at each step.
+- **Gaps that merge, ranked by demand.** The same question asked in other words ("Can I bring my dog to work?", "Are dogs allowed in the office?") joins the open gap instead of opening a new one and pinging the owner again. The match is a weighted word overlap, where generic words such as "policy" or "scheme" count half and cannot match on their own. Gaps are ranked by how many different people are waiting, and the asker is told they've been added. Help-center gaps and staff gaps never mix.
+- **Page health from reactions.** A daily scan reads the 👍/👎/outdated reactions on answers and flags a page once enough people reacted and at least half say it isn't helping. Its owner gets one review task, one Slack DM a day at most, and the evidence: which answers, who reacted, to what question.
+- **Monday digest.** Each owner gets one Slack DM a week with the questions waiting for them (and how many people asked), their flagged pages and their review tasks, instead of a message per question.
 - **Page reviews.** Pages past their review date, and pages someone flags as outdated, become review tasks for their owner. Answers from them carry a note.
 - **Admin console.** Sources and sync, a who-can-read-what matrix (admins can simulate a sharing change at the source), answer settings and the audit log. The log records every question, the pages used and how many were withheld. Storing the question wording can be switched off.
 - **Slack app.** It verifies Slack request signatures (v0 HMAC, 5-minute replay window) and handles `app_mention` with threaded replies, DMs and the `/ask` slash command. Feedback buttons use Block Kit. Slack's retries are de-duplicated by event id, and bot and unknown users are ignored.
@@ -30,18 +33,26 @@ The demo runs a made-up 140-person company, Fernhill, with six people, three cha
 
 ## The service
 
-`lantern/service.py` runs it all as one service: SQLite storage (Postgres-ready), background jobs with retries, backoff and idempotency keys, roles checked on every action, an append-only audit log with a hash chain, adapters for Confluence, Google Drive, Notion, Zendesk Guide, Zendesk Support, Slack and Claude (mocks in the demo, live clients from environment variables), structured JSON logs and an HTTP API (`lantern/api.py`, FastAPI):
+`lantern/service.py` runs it all as one service: SQLite storage with ordered migrations (Postgres-ready), so gaps, reviews, published answers, settings and sharing changes survive a restart; background jobs with retries, backoff and idempotency keys, roles checked on every action, an append-only audit log with a hash chain, adapters for Confluence, Google Drive, Notion, Zendesk Guide, Zendesk Support, Slack and Claude (mocks in the demo, live clients from environment variables), structured JSON logs and an HTTP API (`lantern/api.py`, FastAPI):
 
 ```
 source.sync (Confluence, Drive, Notion, Zendesk Guide) -> index.rebuild
-Slack question -> answer or gap -> gap.notify (Slack DM to the owner)
+Slack question -> answer, or gap (new or merged) -> gap.notify (Slack DM to the owner, once per gap)
 website chat -> answer, or handoff -> ticket.create (Zendesk) -> slack.post (urgent only)
+health.scan (daily) -> review task + slack.dm      digest.weekly -> digest.send per owner
+gap.published / ticket.created / page.flagged -> webhook.deliver (signed, retried)
 ```
 
-The **Operations** view in the demo shows a recorded morning of it: a Notion rate limit and a Zendesk outage that recover, an urgent ticket posted to a Slack channel that didn't exist (parked, the setting fixed, posted again), a refused settings change, the audit chain verified and a tamper drill.
+- **Auth and limits.** API keys (`X-API-Key`, stored hashed, shown once, revocable) act as one person, so the same role checks apply. Every caller is rate-limited (token bucket, `429` with `Retry-After`); the public chat is limited per conversation and per address. `LANTERN_AUTH=keys` turns off the demo `X-User` header.
+- **Signed webhooks in.** `POST /slack/events` checks Slack's signature and answers the Events API URL check; `POST /api/webhooks/zendesk` checks Zendesk's signature. Stale, forged and repeated deliveries are refused and recorded, and a repeated event id is handled once.
+- **Signed webhooks out.** Subscribers get `gap.published`, `ticket.created` and `page.flagged`, signed with HMAC-SHA256 over timestamp and body, delivered as jobs with retries and a stable event id.
+- **Safe edits, lists and exports.** Gap actions take `If-Match` with the gap's version, so two people acting on the same gap can't overwrite each other (`409`). Lists page, filter and search; owners see their own gaps. Questions, gaps, tickets and the audit log export as CSV.
+- **Worker.** `python -m lantern worker` runs the schedule (source sync, the daily health scan, the Monday digest) and the job queue; each scheduled run has an idempotency key per period, so two workers or a restart never send a digest twice.
+
+The **Operations** view in the demo shows a recorded morning of it: a Notion rate limit and a Zendesk outage that recover, an urgent ticket posted to a Slack channel that didn't exist (parked, the setting fixed, posted again), a refused settings change, the audit chain verified and a tamper drill. Its **Webhooks** tab shows a Slack event delivered twice and handled once, a forged and a replayed Zendesk call refused, and an outgoing webhook that failed once and was retried; **API and keys** lists the keys (one revoked) and the endpoints.
 
 ```bash
-docker compose up            # the API on http://localhost:8000/docs, SQLite in ./var
+docker compose up            # the API on http://localhost:8000/docs and the worker, sharing one SQLite volume
 curl -X POST localhost:8000/api/chat/W-1 -H 'content-type: application/json' -d '{"message":"What is the API rate limit?"}'
 curl localhost:8000/api/tickets -H 'X-User: sam'
 ```
@@ -54,7 +65,8 @@ Python 3.9 or newer. The core, the evals and the offline demo use only the stand
 python -m lantern demo                       # a walk through the main behaviours
 python -m lantern ask "How much annual leave do I get?" --as dev
 python -m lantern ask "Who approves a discount above 20%?" --as ana --in ask-people-ops
-python -m lantern eval                       # question set and leak sweep
+python -m lantern eval                       # question set, leak sweep, gap merging, page health
+python -m lantern worker --once              # one pass of the schedule and the job queue
 python -m lantern site                       # rebuild site/index.html
 pip install -r requirements.txt && python -m pytest -q
 ```
@@ -67,15 +79,16 @@ Live mode: set `ANTHROPIC_API_KEY` and `LANTERN_LIVE=1` (see `.env.example`) to 
 |---|---|---|
 | Retrieval | `lantern/engine.py` | BM25 over page sections, an access filter before ranking, archived versions down-weighted, and the decision to answer, name a restricted page, or route the question. Also channel intersection and private replies. |
 | Drafts | `lantern/answer.py` | Claude drafts from the allowed passages (JSON schema output). Code validates citations, archive use and every number. Offline replay comes from `recorded.json`. |
+| Insights | `lantern/insights.py` | Which questions are the same gap, demand, page health with its evidence, and each owner's weekly digest. `web/engine.js` ports the matching and a parity test requires the same scores. |
 | Workspace | `lantern/workspace.py` | Feedback, gap queue with roles, settings with limits, sharing changes that apply to the next question, the audit log. |
 | Slack | `lantern/slack_app.py` | Signing, event routing, de-duplication, Block Kit replies, the slash command, buttons, the Bolt adapter. |
 | Connectors | `lantern/connectors.py` | Maps each source's native sharing to directory groups. Principals it can't map are dropped (fails closed). |
-| Evals | `lantern/evals.py` | The question set in `cases.py`, plus a leak sweep. The sweep asks every person the exact wording of every page they may not read and fails on any canary phrase, any hidden page title, or any answer from a page they can't read. |
+| Evals | `lantern/evals.py` | The question set in `cases.py`, labelled pairs for gap merging (same question or not) and page-health cases, plus a leak sweep. The sweep asks every person the exact wording of every page they may not read and fails on any canary phrase, any hidden page title, or any answer from a page they can't read. |
 | Customers | `lantern/support.py` | The help-center index, redaction, handover rules, the ticket an agent gets. `web/support.js` ports the rules for the live chat and `tests/test_parity.py` requires the same decisions. |
-| Service | `lantern/service.py`, `lantern/api.py`, `lantern/platform/` | Storage, jobs, roles, audit log, adapters, logs and the HTTP API. |
+| Service | `lantern/service.py`, `lantern/api.py`, `lantern/platform/` | Storage and migrations, jobs and the schedule, roles, API keys and rate limits, signed webhooks in and out, audit log, adapters, logs and the HTTP API. |
 | Demo | `web/`, `lantern/site.py` | The static demo. `web/engine.js` is a port of the engine for free-text questions, and `tests/test_parity.py` runs it under node and requires identical decisions. |
 
-CI runs the tests, the evals and the offline demo on Python 3.9 and 3.12. It also checks that the committed demo page matches what the code builds.
+CI runs the tests, the evals, the offline demo and one worker pass on a fresh database on Python 3.9 and 3.12. It also checks that the committed demo page matches what the code builds.
 
 ## Design choices
 
@@ -83,6 +96,7 @@ CI runs the tests, the evals and the offline demo on Python 3.9 and 3.12. It als
 - **Filter before ranking, not after.** Filtering results after search can still let a hidden page push an answer out or leak through a summary. Here hidden pages never reach the ranking for that reader.
 - **Channels are the hard case.** One person asking in a channel is answering for everyone in it. Lantern answers in the open only from pages the whole channel can read.
 - **"I don't know" has a next step.** Every unanswered question gets an owner, and the answer becomes a page with its own sharing. This is how the knowledge base grows from real questions.
+- **Count people, not messages.** Five people asking the same thing is one gap with five people waiting, and the owner hears about it once. That ranking is what tells a team which page to write first.
 - **A Slack-shaped demo.** The live demo looks like the place people will actually use it: channels, threads, private replies and source pages that open beside the chat. The admin work lives in a separate knowledge desk.
 
 ## Screenshots
