@@ -81,10 +81,19 @@ def reply(ws, msg, channel_id):
 
 
 class Handler:
-    def __init__(self, ws, secret):
+    def __init__(self, ws, secret, once=None):
+        """once(event_id) -> True the first time an event is seen. The service passes one backed by the
+        database, so a retry after a restart is still answered once."""
         self.ws = ws
         self.secret = secret
         self.seen = set()
+        self.once = once or self._once
+
+    def _once(self, event_id):
+        if event_id in self.seen:
+            return False
+        self.seen.add(event_id)
+        return True
 
     def handle(self, headers, body, now=None):
         if not verify(self.secret, headers.get("X-Slack-Request-Timestamp"), body,
@@ -100,9 +109,8 @@ class Handler:
             return 200, {"challenge": data["challenge"]}
         if data.get("type") != "event_callback":
             return 200, {}
-        if data["event_id"] in self.seen:  # Slack retries; answer once
+        if not self.once(data["event_id"]):  # Slack retries; answer once
             return 200, {"duplicate": True}
-        self.seen.add(data["event_id"])
         ev = data["event"]
         if ev.get("bot_id"):
             return 200, {}
