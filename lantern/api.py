@@ -1,117 +1,241 @@
-"""HTTP API over service.Service (FastAPI). X-User stands in for SSO: map your identity provider's
-user to a role. The website chat endpoint is public and keyed by the conversation id.
+"""HTTP API over service.Service (FastAPI).
+
+Who is calling: an API key (`X-API-Key`, for scripts and integrations) or, in development, the `X-User`
+header that stands in for SSO. Set LANTERN_AUTH=keys to accept keys only. Every caller is rate-limited;
+the public website chat is limited per conversation and per client address. Slack and Zendesk post to
+their own signed endpoints.
 
     LANTERN_SERVICE=1 uvicorn lantern.api:app
 """
 import os
 
 try:
-    from fastapi import Body, FastAPI, Header, HTTPException
+    from fastapi import Body, Depends, FastAPI, Header, HTTPException, Request
+    from fastapi.responses import Response
 except ImportError:  # the core and the offline demo run without FastAPI
     FastAPI = None
 
 from .platform.auth import Forbidden
+from .platform.store import Conflict
 from .service import Service
 from .workspace import Denied
 
 
 def make_app(svc=None):
     from .platform.logs import RECENT
+    from .slack_app import Handler
 
     svc = svc or Service()
-    app = FastAPI(title="Lantern knowledge and support assistant", version="2.0")
+    app = FastAPI(title="Lantern knowledge and support assistant", version="3.0")
 
     def guard(fn, *a, **kw):
         try:
             return fn(*a, **kw)
+        except Conflict as e:
+            raise HTTPException(409, str(e))
         except Forbidden as e:
             raise HTTPException(403, str(e))
         except Denied as e:
             raise HTTPException(409, str(e))
+        except ValueError as e:
+            raise HTTPException(422, str(e))
         except KeyError:
             raise HTTPException(404, "Not found.")
 
     def need(user, perm):
         guard(svc.roles.require, user, perm)
 
+    def identity(x_api_key: str = Header(None), x_user: str = Header(None)):
+        who = svc.keys.verify(x_api_key) if x_api_key else (x_user if svc.allow_user_header else None)
+        if not who:
+            raise HTTPException(401, "Send a valid X-API-Key." if x_api_key or not svc.allow_user_header else "Send X-API-Key or X-User.")
+        wait = svc.limits.take(who)
+        if wait:
+            raise HTTPException(429, f"Too many requests; try again in {wait} s.", headers={"Retry-After": str(max(1, int(wait + 0.999)))})
+        return who
+
     @app.get("/api/health")
     def health():
-        return {"ok": True, "jobs": svc.jobs.counts(), "audit": svc.audit.verify()}
+        return {"ok": True, "jobs": svc.jobs.counts(), "audit": svc.audit.verify(), "schema": svc.s.schema_version()}
 
+    # ---------- staff ----------
     @app.post("/api/ask")
-    def ask(body: dict = Body(...), x_user: str = Header(...)):
-        m = guard(svc.ask, x_user, body.get("question", ""), body.get("channel"))
-        return {k: m.get(k) for k in ("id", "decision", "visibility", "text", "chunks", "owner")}
+    def ask(body: dict = Body(...), who: str = Depends(identity)):
+        m = guard(svc.ask, who, body.get("question", ""), body.get("channel"))
+        return {k: m.get(k) for k in ("id", "decision", "visibility", "text", "chunks", "owner", "gap")}
 
+    @app.post("/api/messages/{message_id}/feedback")
+    def feedback(message_id: str, kind: str = Body(..., embed=True), who: str = Depends(identity)):
+        return guard(svc.feedback, who, message_id, kind)
+
+    @app.get("/api/questions")
+    def questions(q: str = None, decision: str = None, asker: str = None, channel: str = None, limit: int = 50, offset: int = 0,
+                  who: str = Depends(identity)):
+        return guard(svc.find, who, "questions", q=q, limit=limit, offset=max(0, offset), decision=decision, asker=asker, channel=channel)
+
+    @app.get("/api/gaps")
+    def gaps(q: str = None, state: str = None, owner: str = None, kind: str = None, limit: int = 50, offset: int = 0,
+             who: str = Depends(identity)):
+        return guard(svc.find, who, "gaps", q=q, limit=limit, offset=max(0, offset), state=state, owner=owner, kind=kind)
+
+    @app.post("/api/gaps/{gap_id}/{action}")
+    def gap(gap_id: str, action: str, body: dict = Body({}), who: str = Depends(identity), if_match: int = Header(None)):
+        if action not in ("assign", "answer", "publish", "dismiss", "reopen"):
+            raise HTTPException(404, "No such action.")
+        return guard(svc.move_gap, who, gap_id, action, expect_version=if_match, **body)
+
+    @app.get("/api/reviews")
+    def reviews(state: str = None, owner: str = None, limit: int = 50, offset: int = 0, who: str = Depends(identity)):
+        return guard(svc.find, who, "reviews", limit=limit, offset=max(0, offset), state=state, owner=owner)
+
+    @app.post("/api/reviews/{review_id}/done")
+    def review_done(review_id: str, note: str = Body("", embed=True), who: str = Depends(identity)):
+        return guard(svc.close_review, who, review_id, note)
+
+    @app.get("/api/insights/pages")
+    def pages(who: str = Depends(identity)):
+        need(who, "question.ask")
+        return svc.health()
+
+    @app.get("/api/digest/{owner}")
+    def digest(owner: str, who: str = Depends(identity)):
+        return guard(svc.digest_preview, who, owner) or {"owner": owner, "text": None}
+
+    @app.post("/api/digest/run")
+    def digest_run(who: str = Depends(identity)):
+        return guard(svc.run_digest, who)
+
+    # ---------- customers (public) ----------
     @app.post("/api/chat/{session_id}")
-    def chat(session_id: str, body: dict = Body(...)):
+    def chat(session_id: str, request: Request, body: dict = Body(...)):
+        wait = svc.chat_allowed(session_id, request.client.host if request.client else "anon")
+        if wait:
+            raise HTTPException(429, "You're sending messages very fast; try again in a moment.", headers={"Retry-After": str(max(1, int(wait + 0.999)))})
+        if len(body.get("message", "")) > 2000:
+            raise HTTPException(413, "Please keep a message under 2,000 characters.")
         r = guard(svc.widget, session_id, body.get("message", ""), body.get("page", "/"), body.get("email"))
         return {k: r.get(k) for k in ("kind", "text", "article", "title", "priority")}
 
     @app.get("/api/tickets")
-    def tickets(x_user: str = Header(...)):
-        need(x_user, "ticket.read")
-        return svc.snapshot()["tickets"]
+    def tickets(q: str = None, status: str = None, priority: str = None, limit: int = 50, offset: int = 0, who: str = Depends(identity)):
+        return guard(svc.find, who, "tickets", q=q, limit=limit, offset=max(0, offset), status=status, priority=priority)
 
     @app.post("/api/tickets/{ticket_id}/reply")
-    def reply(ticket_id: int, body: dict = Body(...), x_user: str = Header(...)):
-        return guard(svc.reply_ticket, x_user, ticket_id, body.get("text", ""))
+    def reply(ticket_id: int, body: dict = Body(...), who: str = Depends(identity)):
+        return guard(svc.reply_ticket, who, ticket_id, body.get("text", ""))
 
-    @app.get("/api/gaps")
-    def gaps(x_user: str = Header(...)):
-        need(x_user, "gap.manage")
-        return svc.ws.gaps
+    # ---------- signed incoming webhooks ----------
+    @app.post("/slack/events")
+    async def slack_events(request: Request):
+        body = (await request.body()).decode()
+        h = Handler(svc.slack_facade(), svc.slack_secret, once=lambda eid: svc.webhooks.once("slack", eid)[0] == "accepted")
+        status, out = h.handle({"X-Slack-Request-Timestamp": request.headers.get("x-slack-request-timestamp"),
+                                "X-Slack-Signature": request.headers.get("x-slack-signature"),
+                                "Content-Type": request.headers.get("content-type", "")}, body, now=svc.s.clock())
+        if status == 401:
+            svc.webhooks._log("slack", None, "rejected", "bad signature")
+            raise HTTPException(401, "bad signature")
+        if out.get("method"):  # Events API: answer through chat.postMessage, as a job with retries
+            method = out.pop("method")
+            svc.jobs.enqueue("slack.reply", {"method": method, "payload": out})
+            return {"ok": True}
+        return out
 
-    @app.post("/api/gaps/{gap_id}/{action}")
-    def gap(gap_id: str, action: str, body: dict = Body({}), x_user: str = Header(...)):
-        need(x_user, "question.ask")
-        return guard(svc.move_gap, x_user, gap_id, action, **body)
+    @app.post("/api/webhooks/zendesk")
+    async def zendesk(request: Request, x_zendesk_webhook_signature: str = Header(None),
+                      x_zendesk_webhook_signature_timestamp: str = Header(None)):
+        r = svc.zendesk_event(x_zendesk_webhook_signature_timestamp, x_zendesk_webhook_signature, await request.body())
+        if r["outcome"] == "rejected":
+            raise HTTPException(401, r["reason"])
+        return r
 
+    @app.get("/api/webhooks/events")
+    def webhook_log(who: str = Depends(identity)):
+        need(who, "audit.read")
+        return svc.webhooks.recent()
+
+    # ---------- outgoing webhooks and keys ----------
+    @app.get("/api/subscriptions")
+    def subs(who: str = Depends(identity)):
+        need(who, "webhooks.manage")
+        return svc.subscriptions()
+
+    @app.post("/api/subscriptions")
+    def subscribe(url: str = Body(...), events: list = Body(...), who: str = Depends(identity)):
+        return guard(svc.subscribe, who, url, events)
+
+    @app.delete("/api/subscriptions/{sub_id}")
+    def unsubscribe(sub_id: int, who: str = Depends(identity)):
+        guard(svc.unsubscribe, who, sub_id)
+        return {"removed": sub_id}
+
+    @app.get("/api/keys")
+    def keys(who: str = Depends(identity)):
+        need(who, "keys.manage")
+        return svc.keys.list()
+
+    @app.post("/api/keys")
+    def new_key(user: str = Body(...), label: str = Body(...), who: str = Depends(identity)):
+        return guard(svc.create_key, who, user, label)
+
+    @app.delete("/api/keys/{key_id}")
+    def revoke_key(key_id: int, who: str = Depends(identity)):
+        guard(svc.revoke_key, who, key_id)
+        return {"revoked": key_id}
+
+    # ---------- admin ----------
     @app.post("/api/sources/sync")
-    def sync(x_user: str = Header(...)):
-        return guard(svc.sync_all, x_user)
+    def sync(who: str = Depends(identity)):
+        return guard(svc.sync_all, who)
 
     @app.get("/api/jobs")
-    def jobs(status: str = None, x_user: str = Header(...)):
-        need(x_user, "audit.read")
+    def jobs(status: str = None, who: str = Depends(identity)):
+        need(who, "audit.read")
         return {"counts": svc.jobs.counts(), "jobs": svc.jobs.list(status)}
 
     @app.post("/api/jobs/run")
-    def run_jobs(x_user: str = Header(...)):
-        need(x_user, "jobs.manage")
+    def run_jobs(who: str = Depends(identity)):
+        need(who, "jobs.manage")
         return svc.jobs.run_due()
 
     @app.post("/api/jobs/{job_id}/{what}")
-    def job_action(job_id: int, what: str, x_user: str = Header(...)):
-        need(x_user, "jobs.manage")
+    def job_action(job_id: int, what: str, who: str = Depends(identity)):
+        need(who, "jobs.manage")
         if what not in ("retry", "drop"):
             raise HTTPException(404, "retry or drop")
-        getattr(svc.jobs, what)(job_id, x_user)
+        getattr(svc.jobs, what)(job_id, who)
         return svc.jobs.get(job_id)
 
     @app.get("/api/audit")
-    def audit(target: str = None, x_user: str = Header(...)):
-        need(x_user, "audit.read")
-        return {"verify": svc.audit.verify(), "entries": svc.audit.entries(target)}
+    def audit(target: str = None, limit: int = 50, offset: int = 0, who: str = Depends(identity)):
+        need(who, "audit.read")
+        entries = svc.audit.entries(target, limit=100000)
+        return {"verify": svc.audit.verify(), "total": len(entries), "entries": entries[max(0, offset):max(0, offset) + min(max(1, limit), 200)]}
+
+    @app.get("/api/export/{what}.csv")
+    def export(what: str, state: str = None, status: str = None, decision: str = None, who: str = Depends(identity)):
+        filters = {k: v for k, v in (("state", state), ("status", status), ("decision", decision)) if v}
+        body = guard(svc.export_csv, who, what, **filters)
+        return Response(body, media_type="text/csv", headers={"Content-Disposition": f'attachment; filename="lantern-{what}.csv"'})
 
     @app.get("/api/settings")
-    def settings(x_user: str = Header(...)):
-        need(x_user, "question.ask")
+    def settings(who: str = Depends(identity)):
+        need(who, "question.ask")
         return svc.snapshot()["settings"]
 
     @app.put("/api/settings/{key}")
-    def set_setting(key: str, value=Body(..., embed=True), x_user: str = Header(...)):
-        guard(svc.update_setting, x_user, key, value)
+    def set_setting(key: str, value=Body(..., embed=True), who: str = Depends(identity)):
+        guard(svc.update_setting, who, key, value)
         return {key: svc.s.setting(key)}
 
     @app.get("/api/integrations")
-    def integrations(x_user: str = Header(...)):
-        need(x_user, "audit.read")
+    def integrations(who: str = Depends(identity)):
+        need(who, "audit.read")
         return svc.integrations()
 
     @app.get("/api/logs")
-    def logs(x_user: str = Header(...)):
-        need(x_user, "jobs.manage")
+    def logs(who: str = Depends(identity)):
+        need(who, "jobs.manage")
         return list(RECENT)[-200:]
 
     app.state.service = svc
@@ -126,7 +250,7 @@ def _service():
 
     logs.setup(stream=sys.stdout)
     svc = Service(Store(os.environ.get("LANTERN_DB", "var/lantern.db")))
-    svc.sync_all()
+    svc.schedule()
     svc.jobs.run_due()
     return make_app(svc)
 

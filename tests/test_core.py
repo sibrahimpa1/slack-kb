@@ -149,8 +149,11 @@ def test_feedback_routes_to_owner(ws):
     m = ws.ask("maya", "Can I carry over unused vacation days?")
     ws.feedback(m["id"], "maya", "outdated")
     ws.feedback(m["id"], "maya", "not_helpful")
-    assert ws.reviews[-1]["doc"] == "D-04" and ws.reviews[-1]["owner"] == "ruth"
+    r = [x for x in ws.reviews if x["doc"] == "D-04" and x["state"] == "open"]
+    assert len(r) == 1 and r[0]["owner"] == "ruth" and "flagged outdated by maya" in r[0]["reason"]
     assert ws.gaps[-1]["kind"] == "answer not helpful"
+    ws.feedback(m["id"], "maya", "not_helpful")  # the same reaction twice counts once
+    assert [f for f in m["feedback"] if tuple(f) == ("maya", "not_helpful")] == [("maya", "not_helpful")]
 
 
 # settings, permissions, audit ----------------------------------------------

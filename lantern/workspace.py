@@ -4,7 +4,7 @@ or the admin console does goes through here, so the rules live in one place.
 """
 import copy
 
-from . import answer, corpus, engine
+from . import answer, corpus, engine, insights
 
 
 class Denied(Exception):
@@ -33,7 +33,7 @@ class Workspace:
         self.clock = 0
         for d in self.index.docs.values():
             if d["review_by"] < corpus.NOW and not d.get("superseded_by"):
-                self.reviews.append({"doc": d["id"], "owner": d["owner"], "reason": f"review date {d['review_by']} has passed", "state": "open"})
+                self.add_review(d["id"], d["owner"], f"review date {d['review_by']} has passed")
 
     # helpers -----------------------------------------------------------
     def tick(self):
@@ -46,6 +46,42 @@ class Workspace:
     def is_admin(self, user):
         return user in corpus.ADMINS
 
+    def add_review(self, doc_id, owner, reason):
+        """One open review task per page: a second reason is added to the open one."""
+        r = next((x for x in self.reviews if x["doc"] == doc_id and x["state"] == "open"), None)
+        if r:
+            if reason not in r["reason"]:
+                r["reason"] += f"; {reason}"
+            return r
+        r = {"id": f"R-{len(self.reviews) + 1:02d}", "doc": doc_id, "owner": owner, "reason": reason, "state": "open"}
+        self.reviews.append(r)
+        return r
+
+    def close_review(self, review_id, actor, note=""):
+        r = next(x for x in self.reviews if x.get("id") == review_id)
+        if r["state"] != "open":
+            raise Denied(f"review {review_id} is already {r['state']}")
+        if actor != r["owner"] and not self.is_admin(actor):
+            raise Denied("only the page owner or a knowledge admin can close a review")
+        r.update(state="done", closed_by=actor, note=note)
+        self.log(actor, "review done", {"review": review_id, "doc": r["doc"]})
+        return r
+
+    def add_gap(self, question, asker, channel, owner, kind):
+        """A question nobody could answer. If an open gap already asks the same thing, this ask joins it
+        (its demand grows) instead of opening a second gap for the same owner."""
+        public = kind == "help center gap"  # customers' gaps and staff gaps never mix
+        g, score = insights.match_gap([x for x in self.gaps if (x["kind"] == "help center gap") == public], question)
+        ask = {"asker": asker, "channel": channel, "question": question, "kind": kind}
+        if g:
+            g["asks"].append(dict(ask, similarity=score))
+            g["history"].append(("asked again", asker))
+            return g, True
+        g = {"id": f"G-{len(self.gaps) + 1:02d}", "question": question, "asker": asker, "channel": channel, "owner": owner,
+             "state": "open", "kind": kind, "history": [("open", asker)], "asks": [ask]}
+        self.gaps.append(g)
+        return g, False
+
     # questions ---------------------------------------------------------
     def ask(self, asker, question, channel=None, case_id=None):
         if channel and asker not in self.channels[channel]["members"]:
@@ -56,9 +92,8 @@ class Workspace:
                "feedback": []}
         self.messages.append(msg)
         if r["decision"] == "unknown":
-            self.gaps.append({"id": f"G-{len(self.gaps) + 1:02d}", "question": question, "asker": asker,
-                              "channel": channel, "owner": r["owner"], "state": "open", "kind": "no answer",
-                              "history": [("open", asker)]})
+            g, merged = self.add_gap(question, asker, channel, r["owner"], "no answer")
+            msg["gap"], msg["gap_merged"] = g["id"], merged
         withheld = sum(1 for d in self.index.docs if not engine.can_read(self.index, self.users[asker]["groups"], d))
         self.log(asker, "question", {
             "message": msg["id"], "decision": r["decision"], "visibility": r["visibility"],
@@ -70,22 +105,28 @@ class Workspace:
         return msg
 
     def feedback(self, message_id, user, kind):
-        msg = next(m for m in self.messages if m["id"] == message_id)
+        msg = next((m for m in self.messages if m["id"] == message_id), None)
+        if msg is None:
+            raise KeyError(message_id)
         if kind not in ("helpful", "not_helpful", "outdated"):
             raise ValueError(kind)
+        if any(tuple(f) == (user, kind) for f in msg["feedback"]):
+            return msg  # the same reaction twice counts once
         msg["feedback"].append((user, kind))
         if kind == "not_helpful":
-            self.gaps.append({"id": f"G-{len(self.gaps) + 1:02d}", "question": msg["question"], "asker": user,
-                              "channel": msg["channel"], "owner": msg.get("owner") or "ruth", "state": "open",
-                              "kind": "answer not helpful", "history": [("open", user)]})
+            self.add_gap(msg["question"], user, msg["channel"], msg.get("owner") or "ruth", "answer not helpful")
         if kind == "outdated" and msg.get("doc"):
             doc = self.index.docs[msg["doc"]]
-            self.reviews.append({"doc": doc["id"], "owner": doc["owner"], "reason": f"flagged outdated by {user}", "state": "open"})
+            self.add_review(doc["id"], doc["owner"], f"flagged outdated by {user}")
         self.log(user, "feedback", {"message": message_id, "kind": kind})
+        return msg
 
     # gap queue ---------------------------------------------------------
     def gap(self, gap_id):
-        return next(g for g in self.gaps if g["id"] == gap_id)
+        g = next((g for g in self.gaps if g["id"] == gap_id), None)
+        if g is None:
+            raise KeyError(gap_id)
+        return g
 
     def move(self, gap_id, actor, action, **kw):
         g = self.gap(gap_id)

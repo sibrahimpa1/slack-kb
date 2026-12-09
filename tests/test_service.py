@@ -86,7 +86,7 @@ def test_api():
     r = c.post("/api/chat/W-900", json={"message": "What is the API rate limit?"}).json()
     assert r["kind"] == "answer" and r["article"] == "H-05"
     assert c.get("/api/tickets", headers={"X-User": "maya"}).status_code == 403
-    assert len(c.get("/api/tickets", headers={"X-User": "sam"}).json()) == 4
+    assert c.get("/api/tickets", headers={"X-User": "sam"}).json()["total"] == 4
     assert c.put("/api/settings/widget_enabled", json={"value": False}, headers={"X-User": "jonas"}).status_code == 403
     a = c.post("/api/ask", json={"question": "How much annual leave do I get?"}, headers={"X-User": "maya"}).json()
     assert a["decision"] in ("answer", "unknown", "restricted")
