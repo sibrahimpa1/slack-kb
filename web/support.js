@@ -1,7 +1,7 @@
 /* Lantern for customers and the operations view.
    #support/<conversation>  the website chat: a customer page with the assistant, and what code decided
    #tickets/<id>            the support inbox the handovers land in (Zendesk in production)
-   #ops/<tab>               jobs, sources, integrations, audit log, roles, settings, logs
+   #ops/<tab>               jobs, sources, integrations, audit log, roles, webhooks, api, settings, logs
    The recorded conversations, tickets and jobs are a real run of service.py, built into the page.
    A new message in the chat runs support rules ported from support.py (tests/test_parity.py checks
    they decide the same); what you do here changes this browser's copy only. */
@@ -92,7 +92,7 @@
     }
 
     function opsView(arg) {
-      var sub = arg || "jobs", me = A.S.as, tabs = [["jobs", "Jobs"], ["sources", "Sources"], ["integrations", "Integrations"], ["audit", "Audit log"], ["roles", "Roles"], ["settings", "Settings"], ["logs", "Logs"]];
+      var sub = arg || "jobs", me = A.S.as, tabs = [["jobs", "Jobs"], ["sources", "Sources"], ["integrations", "Integrations"], ["audit", "Audit log"], ["roles", "Roles"], ["webhooks", "Webhooks"], ["api", "API and keys"], ["settings", "Settings"], ["logs", "Logs"]];
       var jobs = SV.jobs.map(function (j) { return Object.assign({}, j, { status: L.jobs[j.id] || j.status }); });
       var retried = jobs.filter(function (j) { return j.attempts > 1; }).length, dead = jobs.filter(function (j) { return j.status === "dead"; }).length;
       var figs = '<div class="figs"><div><b>' + jobs.length + '</b>jobs this morning</div><div><b>' + retried + '</b>recovered after an outage</div><div><b>' + SV.tickets.length + '</b>tickets, one per conversation</div><div><b class="okc">' + (SV.audit_ok.ok ? "Intact" : "Broken") + "</b>audit chain, verified</div></div>";
@@ -115,13 +115,45 @@
         b = '<p class="lede">Who may do what. The API checks it on every request; the X-User header stands in for SSO.</p><table><thead><tr><th>Action</th>' + m.roles.map(function (r) { return "<th>" + esc(r) + "</th>"; }).join("") + "</tr></thead><tbody>" +
           Object.keys(m.actions).map(function (a) { return "<tr><td><code>" + esc(a) + "</code></td>" + m.actions[a].map(function (x) { return "<td>" + (x ? "✓" : '<span class="mute">–</span>') + "</td>"; }).join("") + "</tr>"; }).join("") + "</tbody></table>" +
           '<h3>People</h3><p class="small">' + Object.keys(SV.users).map(function (k) { return esc(SV.users[k].name) + " · " + esc(SV.users[k].role); }).join("<br>") + "</p>";
+      } else if (sub === "webhooks") {
+        var dl = SV.deliveries || [], ev = SV.webhook_events || [];
+        b = '<p class="lede">Slack and Zendesk post to signed endpoints: a request must carry a valid HMAC signature over its timestamp and body, be under five minutes old and use an event id that hasn\'t been accepted before, so a forged or replayed request does nothing. Outgoing webhooks are signed the same way and delivered as jobs with retries; this morning the client\'s endpoint failed once and got the event on the next try, with the same event id.</p>' +
+          '<h3>Incoming</h3><table><thead><tr><th>#</th><th>From</th><th>Event id</th><th>Outcome</th><th>Why</th></tr></thead><tbody>' +
+          ev.map(function (e) { return "<tr><td>" + e.seq + "</td><td><b>" + esc(e.source) + '</b></td><td><code class="mute">' + esc(e.event_id || "–") + '</code></td><td><span class="pill ' + ({ accepted: "ok", duplicate: "grey", rejected: "lock" }[e.outcome]) + '">' + esc(e.outcome) + '</span></td><td class="small">' + esc(e.reason || (e.outcome === "duplicate" ? "seen before: handled once, nothing done" : "signature, age and event id checked")) + "</td></tr>"; }).join("") + "</tbody></table>" +
+          '<h3>Outgoing subscriptions</h3><table><thead><tr><th>#</th><th>Endpoint</th><th>Events</th><th>Secret</th><th>Added by</th></tr></thead><tbody>' +
+          (SV.subscriptions || []).map(function (x) { return "<tr><td>" + x.id + "</td><td><code>" + esc(x.url) + "</code></td><td>" + x.events.map(function (e) { return '<span class="pill g">' + esc(e) + "</span>"; }).join("") + '</td><td><code class="mute">' + esc(x.secret) + "</code></td><td>" + esc(name(x.created_by)) + "</td></tr>"; }).join("") + "</tbody></table>" +
+          '<h3>Deliveries</h3><table><thead><tr><th>Event</th><th>Event id</th><th>Signature</th><th>Result</th></tr></thead><tbody>' +
+          dl.map(function (d, i) { var body = JSON.parse(d.body), failed = dl.slice(i + 1).some(function (x) { return JSON.parse(x.body).id === body.id; }); return "<tr><td><code>" + esc(d.headers["X-Lantern-Event"]) + '</code></td><td><code class="mute">' + esc(body.id) + '</code></td><td><code class="mute">sha256=' + esc(d.headers["X-Lantern-Signature"].slice(0, 16)) + '…</code></td><td><span class="pill ' + (failed ? "warn" : "ok") + '">' + (failed ? "502, retried" : "delivered") + "</span></td></tr>"; }).join("") + "</tbody></table>";
+      } else if (sub === "api") {
+        b = '<p class="lede">Scripts and integrations call the API with a key (<code>X-API-Key</code>), shown once and stored as a hash. A key acts as one person, so the same role checks apply; revoking it stops it at once. Every caller is rate-limited, and the public website chat is limited per conversation and per address. Lists page and filter; exports come as CSV.</p>' +
+          '<h3>Keys</h3><table><thead><tr><th>#</th><th>Prefix</th><th>Acts as</th><th>Label</th><th>Created by</th><th>Status</th></tr></thead><tbody>' +
+          (SV.keys || []).map(function (k) { return "<tr><td>" + k.id + '</td><td><code class="mute">' + esc(k.prefix) + "…</code></td><td>" + esc(name(k.user_id)) + "</td><td>" + esc(k.label) + "</td><td>" + esc(name(k.created_by)) + '</td><td><span class="pill ' + (k.revoked_at ? "lock" : "ok") + '">' + (k.revoked_at ? "revoked" : "active") + "</span></td></tr>"; }).join("") + "</tbody></table>" +
+          "<h3>Endpoints</h3><pre>" + esc([
+            "POST /api/ask                         staff question (X-API-Key or X-User)",
+            "POST /api/messages/{id}/feedback      helpful | not_helpful | outdated",
+            "GET  /api/gaps?state=open&q=dog       paged, ranked by people waiting; owners see their own",
+            "POST /api/gaps/{id}/{action}          assign | answer | publish | dismiss | reopen   (If-Match: version)",
+            "GET  /api/reviews  POST /api/reviews/{id}/done",
+            "GET  /api/insights/pages              page health with the evidence",
+            "GET  /api/digest/{owner}              this week's digest; POST /api/digest/run",
+            "GET  /api/questions?decision=unknown  question log (admins, auditor)",
+            "GET  /api/export/{questions|gaps|tickets|audit}.csv",
+            "POST /api/chat/{conversation}         public website chat (rate-limited)",
+            "POST /slack/events                    Slack Events API, signed (v0)",
+            "POST /api/webhooks/zendesk            Zendesk webhook, signed",
+            "GET/POST/DELETE /api/subscriptions    outgoing webhooks",
+            "GET/POST/DELETE /api/keys             API keys (knowledge admins)"].join("\n")) + "</pre>" +
+          '<p class="small">Database schema version ' + esc(SV.schema_version) + ": ordered migrations, each applied once in its own transaction.</p>";
       } else if (sub === "settings") {
         var st = Object.assign({}, SV.settings, L.settings), ed = can(me, "settings.edit"), dis = ed ? "" : "disabled";
         b = '<p class="lede">Service settings live in the database; every change is audited. ' + (ed ? "" : "Only knowledge admins change them.") + "</p>" +
           '<div class="set"><div><b>Website assistant</b><p>Off: the chat says so and hands nothing over.</p></div><select data-sset="widget_enabled" ' + dis + "><option " + (st.widget_enabled ? "selected" : "") + ">true</option><option " + (!st.widget_enabled ? "selected" : "") + ">false</option></select></div>" +
           '<div class="set"><div><b>Urgent tickets go to</b><p>Slack channel for refunds, cancellations and complaints.</p></div><input data-sset="escalation_channel" value="' + esc(st.escalation_channel) + '" ' + dis + "></div>" +
           '<div class="set"><div><b>Reply target (hours)</b><p>What the assistant promises the customer.</p></div><input type="number" data-sset="reply_target_hours" value="' + st.reply_target_hours + '" ' + dis + "></div>" +
-          '<div class="set"><div><b>Sync every (minutes)</b><p>How often sources are read for changes.</p></div><input type="number" data-sset="sync_every_minutes" value="' + st.sync_every_minutes + '" ' + dis + "></div>";
+          '<div class="set"><div><b>Sync every (minutes)</b><p>How often sources are read for changes.</p></div><input type="number" data-sset="sync_every_minutes" value="' + st.sync_every_minutes + '" ' + dis + "></div>" +
+          '<div class="set"><div><b>Website messages per minute</b><p>Per conversation and per address; protects the model budget.</p></div><input type="number" data-sset="chat_per_minute" value="' + st.chat_per_minute + '" ' + dis + "></div>" +
+          '<div class="set"><div><b>Reactions before a page is judged</b><p>Page health needs this many reactions before it can flag a page.</p></div><input type="number" data-sset="health_min_feedback" value="' + st.health_min_feedback + '" ' + dis + "></div>" +
+          '<div class="set"><div><b>Weekly digest</b><p>Day and hour (UTC) the owners\' digest goes out.</p></div><span>' + ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"][st.digest_weekday] + " " + st.digest_hour + ":00</span></div>";
       } else {
         b = '<p class="lede">Structured logs, one JSON object per line, ready for CloudWatch, Datadog or Loki.</p><pre>' + SV.logs.map(function (l) { return esc(JSON.stringify(l)); }).join("\n") + "</pre>";
       }

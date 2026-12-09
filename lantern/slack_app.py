@@ -68,6 +68,12 @@ def blocks(ws, msg):
         return [{"type": "section", "text": {"type": "mrkdwn", "text": (
             f"There is a document on this, *{doc['title']}*, but it isn't shared with you, so I can't use it. "
             f"{who[msg['owner']]['name']} owns it and can tell you what you're able to know.")}}]
+    if msg.get("gap_merged"):
+        g = ws.gap(msg["gap"]) if hasattr(ws, "gap") else None
+        owner = who.get(g["owner"], {"name": g["owner"]})["name"] if g else who[msg["owner"]]["name"]
+        return [{"type": "section", "text": {"type": "mrkdwn", "text": (
+            f"Others have asked this too and it isn't written down yet. I've added you to the question {owner} already has, "
+            "and you'll get the answer when it's published.")}}]
     return [{"type": "section", "text": {"type": "mrkdwn", "text": (
         f"I couldn't find this written down anywhere I can read. I've asked {who[msg['owner']]['name']}, "
         "and the answer will be added so the next person gets it straight away.")}}]

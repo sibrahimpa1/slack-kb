@@ -3,7 +3,7 @@ engine's own data and results, with the browser port of the engine inlined."""
 import json
 from pathlib import Path
 
-from . import connectors, corpus, engine, evals, support
+from . import connectors, corpus, engine, evals, insights, support
 from .cases import CASES
 from .workspace import Workspace
 
@@ -57,6 +57,13 @@ def payload():
     ws.move(g, "ruth", "assign", to="ruth")
     ws.move(g, "ruth", "answer", text="The guest wifi password is shown on the reception screen and changes every Monday.", groups=["all_staff", "contractors"])
     ws.move(g, "ruth", "publish")
+    from .service import EXTRA_ASKS
+    for who, q, ch in EXTRA_ASKS:  # the same unanswered questions from other people join the open gaps
+        m = ws.ask(who, q, ch)
+        msgs.append(m)
+    carry = next(m for m in msgs if m.get("case") == "Q-03")
+    for who, kind in (("jonas", "not_helpful"), ("ana", "outdated"), ("leo", "not_helpful")):
+        ws.feedback(carry["id"], who, kind)
     ev = evals.run()
     return {
         "now": corpus.NOW, "company": corpus.COMPANY, "groups": corpus.GROUPS,
@@ -67,7 +74,9 @@ def payload():
         "audit": ws.audit, "sync": connectors.sync_all(),
         "evals": {k: v for k, v in ev.items()},
         "engine": {"stop": sorted(engine.STOP), "synonyms": engine.SYNONYMS,
-                   "defaults": engine.DEFAULTS, "now": corpus.NOW},
+                   "defaults": engine.DEFAULTS, "now": corpus.NOW,
+                   "insights": {"merge_at": insights.MERGE_AT, "min_shared": insights.MIN_SHARED, "weak": sorted(insights.WEAK),
+                                "health": insights.HEALTH}},
     }
 
 

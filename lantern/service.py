@@ -461,6 +461,9 @@ class Service:
         class Facade:
             index = svc.ws.index
 
+            def gap(self, gap_id):
+                return svc.ws.gap(gap_id)
+
             def ask(self, user, text, channel=None):
                 return svc.ask(user, text, channel)
 
@@ -642,7 +645,7 @@ def demo_run(path=":memory:"):
     from .cases import CASES
     from .platform import logs
     logs.setup()
-    clock = [1763971200.0]  # 2026-11-24 08:00 UTC
+    clock = [1795507200.0]  # 2026-11-24 08:00 UTC
     svc = Service(Store(path, clock=lambda: clock[0]))
     tick = lambda s: clock.__setitem__(0, clock[0] + s)  # noqa: E731
     svc.adapters["notion"].fail_next(1, ConnectionError("Notion 429: rate limited"))
@@ -721,7 +724,7 @@ def round2(svc, tick):
     tick(30)
     # Slack: a signed mention, then Slack's retry of the same event
     body = json.dumps({"type": "event_callback", "event_id": "Ev0DEMO1", "event": {
-        "type": "app_mention", "user": "U01MAYA", "channel": "C02ENG", "ts": "1763974800.0001",
+        "type": "app_mention", "user": "U01MAYA", "channel": "C02ENG", "ts": "1795510800.0001",
         "text": "<@U0LANTERN> can we deploy to production on Friday afternoon?"}})
     for _ in range(2):
         ts = str(int(svc.s.clock()))

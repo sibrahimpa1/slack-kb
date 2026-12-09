@@ -18,7 +18,7 @@ def run():
     return demo_run()
 
 
-def clocked(path=":memory:", start=1763971200.0):
+def clocked(path=":memory:", start=1795507200.0):
     clock = [start]
     return Service(Store(path, clock=lambda: clock[0])), clock
 
@@ -165,7 +165,7 @@ def test_zendesk_webhook_closes_the_conversation_once(run):
 def test_slack_event_is_answered_once_even_when_retried(run):
     replies = [j for j in run.jobs.list() if j["kind"] == "slack.reply"]
     assert len(replies) == 1 and replies[0]["status"] == "done"
-    assert replies[0]["payload"]["payload"]["thread_ts"] == "1763974800.0001"
+    assert replies[0]["payload"]["payload"]["thread_ts"] == "1795510800.0001"
 
 
 def test_numeric_settings_have_limits():
@@ -251,7 +251,7 @@ def test_api_signed_webhooks(client):
 
 
 def test_worker_schedule_runs_each_piece_once_per_period():
-    svc, clock = clocked(start=1764576000.0)  # Monday 2026-12-01 08:00 UTC: digest day and hour
+    svc, clock = clocked(start=1796025600.0)  # Monday 2026-11-30 08:00 UTC: digest day and hour
     first = svc.schedule()
     second = svc.schedule()
     assert not first["health"]["duplicate"] and second["health"]["duplicate"]
@@ -259,3 +259,13 @@ def test_worker_schedule_runs_each_piece_once_per_period():
     assert all(j["duplicate"] for j in second["sync"])
     clock[0] += 31 * 60  # the next sync period
     assert not any(j["duplicate"] for j in svc.schedule()["sync"])
+
+
+def test_slack_reply_says_the_question_joined_an_open_gap():
+    from lantern.slack_app import blocks
+    from lantern.workspace import Workspace
+    ws = Workspace()
+    ws.ask("jonas", "Can I bring my dog to the office?", "ask-people-ops")
+    m = ws.ask("leo", "Can I bring my dog to work?")
+    text = json.dumps(blocks(ws, m))
+    assert m["gap_merged"] and "Others have asked this too" in text

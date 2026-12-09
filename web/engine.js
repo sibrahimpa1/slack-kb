@@ -144,7 +144,17 @@
       if (personal.decision === "restricted") return Object.assign(personal, { visibility: "ephemeral" });
       return Object.assign(personal, { visibility: "channel" });
     }
-    return { tokenize: tokenize, Index: Index, decide: decide, ask: ask, canRead: canRead };
+    // Port of lantern/insights.py similar(): does a new question join an open gap?
+    var INS = cfg.insights || { merge_at: 0.5, min_shared: 2, weak: [] }, WEAK = new Set(INS.weak);
+    function similar(a, b) {
+      var ta = new Set(tokenize(a)), tb = new Set(tokenize(b)), shared = [], union = new Set();
+      ta.forEach(function (t) { union.add(t); if (tb.has(t)) shared.push(t); });
+      tb.forEach(function (t) { union.add(t); });
+      if (shared.length < INS.min_shared || !shared.some(function (t) { return !WEAK.has(t); })) return 0;
+      var w = function (ts) { var s = 0; ts.forEach(function (t) { s += WEAK.has(t) ? 0.5 : 1; }); return s; };
+      return Math.round(w(shared) / w(union) * 1000) / 1000;
+    }
+    return { tokenize: tokenize, Index: Index, decide: decide, ask: ask, canRead: canRead, similar: similar, mergeAt: INS.merge_at };
   }
 
   if (typeof module !== "undefined" && module.exports) module.exports = { make: make };

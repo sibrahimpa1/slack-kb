@@ -62,3 +62,20 @@ process.stdout.write(JSON.stringify(input.qs.map(q => { const r = sup.reply(q); 
     for q, got in zip(qs, json.loads(res.stdout)):
         r = support.reply(ix, q)
         assert got == [r["kind"], r.get("article"), r.get("priority"), r["clean"], r["text"]], q
+
+
+@pytest.mark.skipif(not shutil.which("node"), reason="node not installed")
+def test_browser_gap_merging_matches_python():
+    from lantern import insights
+    from lantern.cases import MERGE_CASES
+    pairs = [[a, b] for a, b, _ in MERGE_CASES] + [[c["q"], d["q"]] for c in CASES[:12] for d in CASES[12:24]]
+    cfg = {"stop": sorted(engine.STOP), "synonyms": engine.SYNONYMS, "defaults": engine.DEFAULTS, "now": corpus.NOW,
+           "insights": {"merge_at": insights.MERGE_AT, "min_shared": insights.MIN_SHARED, "weak": sorted(insights.WEAK)}}
+    script = """
+const E = require(process.argv[1]).make(JSON.parse(process.argv[2]));
+const pairs = JSON.parse(require('fs').readFileSync(0, 'utf8'));
+process.stdout.write(JSON.stringify(pairs.map(([a, b]) => E.similar(a, b))));
+"""
+    res = subprocess.run(["node", "-e", script, str(ROOT / "web" / "engine.js"), json.dumps(cfg)],
+                         input=json.dumps(pairs), capture_output=True, text=True, check=True)
+    assert json.loads(res.stdout) == [insights.similar(a, b) for a, b in pairs]

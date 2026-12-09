@@ -23,7 +23,7 @@
   function $(sel) { return document.querySelector(sel); }
   function first(n) { return U[n].name.split(" ")[0]; }
   function initials(n) { return U[n].name.split(" ").map(function (p) { return p[0]; }).join(""); }
-  function av(n, cls) { return '<span class="av ' + (cls || "") + '" style="background:' + COLORS[n] + '" title="' + esc(U[n].name) + '">' + initials(n) + "</span>"; }
+  function av(n, cls) { if (!U[n]) return '<span class="av ' + (cls || "") + '" style="background:#8a8f8c" title="' + esc(n) + '">?</span>'; return '<span class="av ' + (cls || "") + '" style="background:' + COLORS[n] + '" title="' + esc(U[n].name) + '">' + initials(n) + "</span>"; }
   function isAdmin(n) { return D.admins.indexOf(n) >= 0; }
   function canRead(n, docId) { return E.canRead(ix, U[n].groups, docId); }
   function srcName(k) { return (D.sources[k] || { name: "Lantern" }).name; }
@@ -58,8 +58,9 @@
       var m = Object.assign({}, r, { id: "M-" + String(++S.msgN).padStart(3, "0"), asker: S.as, channel: ch, question: q, feedback: [], t: time(S.msgN), draft: seed ? seed.draft : null, fresh: true });
       S.msgs.push(m);
       if (m.decision === "unknown") {
-        S.gaps.push({ id: "G-" + String(S.gaps.length + 1).padStart(2, "0"), question: q, asker: S.as, channel: ch, owner: m.owner, state: "open", kind: "no answer", history: [["open", S.as]] });
-        m.gap = S.gaps[S.gaps.length - 1].id;
+        var added = addGap(q, S.as, ch, m.owner, "no answer");
+        m.gap = added[0].id; m.gap_merged = added[1];
+        if (added[1]) toast("Same question as " + added[0].id + ": " + demand(added[0]) + " people are waiting for it now.");
       }
       var docs = Array.from(new Set((m.chunks || []).map(function (c) { return c.split("#")[0]; })));
       log(S.as, "question", { message: m.id, decision: m.decision, visibility: m.visibility, docs: docs,
@@ -74,11 +75,62 @@
     var m = S.msgs.filter(function (x) { return x.id === id; })[0];
     if (!m || m.feedback.some(function (f) { return f[0] === S.as && f[1] === kind; })) return;
     m.feedback.push([S.as, kind]);
-    if (kind === "not_helpful") S.gaps.push({ id: "G-" + String(S.gaps.length + 1).padStart(2, "0"), question: m.question, asker: S.as, channel: m.channel, owner: m.owner || "ruth", state: "open", kind: "answer not helpful", history: [["open", S.as]] });
-    if (kind === "outdated" && m.doc) S.reviews.push({ doc: m.doc, owner: ix.docs[m.doc].owner, reason: "flagged outdated by " + S.as, state: "open" });
+    if (kind === "not_helpful") addGap(m.question, S.as, m.channel, m.owner || "ruth", "answer not helpful");
+    if (kind === "outdated" && m.doc) addReview(m.doc, ix.docs[m.doc].owner, "flagged outdated by " + S.as);
     log(S.as, "feedback", { message: id, kind: kind });
     toast({ helpful: "Thanks, noted.", not_helpful: "Sent to " + first(m.owner || "ruth") + " to improve.", outdated: first(ix.docs[m.doc].owner) + " has a review task now." }[kind]);
     render();
+  }
+
+  // ---------- gaps that merge, page health, digest (mirror lantern/insights.py) ----------
+  var OPEN_GAP = ["open", "assigned", "answered"], HC = D.engine.insights.health;
+  function asksOf(g) { return g.asks && g.asks.length ? g.asks : [{ asker: g.asker, channel: g.channel, question: g.question }]; }
+  function demand(g) { return new Set(asksOf(g).map(function (a) { return a.asker; })).size; }
+  function addGap(q, asker, ch, owner, kind) {
+    var best = null, bestScore = 0;
+    S.gaps.forEach(function (g) {
+      if (OPEN_GAP.indexOf(g.state) < 0 || (g.kind === "help center gap") !== (kind === "help center gap")) return;
+      var sc = Math.max.apply(null, asksOf(g).map(function (a) { return E.similar(q, a.question); }));
+      if (sc >= E.mergeAt && sc > bestScore) { best = g; bestScore = sc; }
+    });
+    var ask = { asker: asker, channel: ch, question: q, kind: kind };
+    if (best) { best.asks = asksOf(best).concat([Object.assign(ask, { similarity: bestScore })]); best.history.push(["asked again", asker]); return [best, true]; }
+    var g = { id: "G-" + String(S.gaps.length + 1).padStart(2, "0"), question: q, asker: asker, channel: ch, owner: owner, state: "open", kind: kind, history: [["open", asker]], asks: [ask] };
+    S.gaps.push(g);
+    return [g, false];
+  }
+  function addReview(doc, owner, reason) {
+    var r = S.reviews.filter(function (x) { return x.doc === doc && x.state === "open"; })[0];
+    if (r) { if (r.reason.indexOf(reason) < 0) r.reason += "; " + reason; return r; }
+    r = { id: "R-" + String(S.reviews.length + 1).padStart(2, "0"), doc: doc, owner: owner, reason: reason, state: "open" };
+    S.reviews.push(r);
+    return r;
+  }
+  function ranked() {
+    return S.gaps.filter(function (g) { return OPEN_GAP.indexOf(g.state) >= 0; }).sort(function (a, b) { return demand(b) - demand(a) || (a.id < b.id ? -1 : 1); });
+  }
+  function health() {
+    var out = {};
+    S.msgs.forEach(function (m) {
+      Array.from(new Set((m.chunks || []).map(function (c) { return c.split("#")[0]; }))).forEach(function (d) {
+        var p = out[d] = out[d] || { doc: d, answers: 0, helpful: 0, not_helpful: 0, outdated: 0, evidence: [] };
+        p.answers++;
+        (m.feedback || []).forEach(function (f) { p[f[1]]++; if (f[1] !== "helpful") p.evidence.push({ message: m.id, by: f[0], kind: f[1], question: m.question }); });
+      });
+    });
+    return Object.keys(out).filter(function (d) { return ix.docs[d]; }).map(function (d) {
+      var p = out[d], doc = ix.docs[d], bad = p.not_helpful + p.outdated, reacted = bad + p.helpful;
+      var flagged = reacted >= HC.min_feedback && bad / reacted >= HC.bad_share, stale = doc.review_by < now() && !doc.superseded_by;
+      return Object.assign(p, { title: doc.title, owner: doc.owner, reacted: reacted, bad_share: reacted ? bad / reacted : 0, flagged: flagged, stale: stale,
+        why: flagged ? bad + " of " + reacted + " reactions say not helpful or outdated" : stale ? "past its review date" : "" });
+    }).sort(function (a, b) { return (b.flagged - a.flagged) || (b.stale - a.stale) || (b.bad_share - a.bad_share) || (b.answers - a.answers) || (a.doc < b.doc ? -1 : 1); });
+  }
+  function digestFor(owner, hs) {
+    var mine = ranked().filter(function (g) { return g.owner === owner; });
+    var tasks = S.reviews.filter(function (r) { return r.owner === owner && r.state === "open"; });
+    var pages = hs.filter(function (h) { return h.owner === owner && h.flagged; });
+    if (!mine.length && !tasks.length && !pages.length) return null;
+    return { gaps: mine, tasks: tasks, pages: pages };
   }
 
   // ---------- gap workflow (mirrors lantern/workspace.py) ----------
@@ -126,9 +178,10 @@
     });
     h += '<h4>Direct messages</h4><a href="#dm" class="' + (S.main === "dm" ? "on" : "") + '"><span class="hash">◉</span>Lantern</a>';
     var mine = S.gaps.filter(function (g) { return (g.state === "open" || g.state === "assigned" || g.state === "answered") && (g.owner === me || isAdmin(me)); }).length;
-    var desk = [["gaps", "Knowledge gaps", mine], ["sources", "Sources and sync"], ["access", "Who can read what"], ["evals", "Evals"], ["settings", "Answer settings"], ["audit", "Audit log"]];
+    var hot = ranked().filter(function (g) { return demand(g) > 1; }).length + health().filter(function (h) { return h.flagged; }).length;
+    var desk = [["demand", "Demand", hot], ["gaps", "Knowledge gaps", mine], ["sources", "Sources and sync"], ["access", "Who can read what"], ["evals", "Evals"], ["settings", "Answer settings"], ["audit", "Audit log"]];
     h += "<h4>Knowledge desk</h4>" + desk.map(function (d) {
-      var on = S.main === d[0] || (d[0] === "gaps" && S.main.indexOf("gap/") === 0);
+      var on = S.main.split("/")[0] === d[0] || (d[0] === "gaps" && S.main.indexOf("gap/") === 0);
       return '<a href="#' + d[0] + '" class="' + (on ? "on" : "") + '"><span class="hash">›</span>' + d[1] + (d[2] ? '<span class="badge">' + d[2] + "</span>" : "") + "</a>";
     }).join("");
     var sup = [["support", "Website chat", 0], ["tickets", "Support inbox", SUP.open()], ["ops", "Operations", 0]];
@@ -136,7 +189,7 @@
       var on = S.main.split("/")[0] === d[0];
       return '<a href="#' + d[0] + '" class="' + (on ? "on" : "") + '"><span class="hash">›</span>' + d[1] + (d[2] ? '<span class="badge">' + d[2] + "</span>" : "") + "</a>";
     }).join("");
-    h += '</nav><div class="keys"><kbd>⌘K</kbd> jump · <kbd>/</kbd> ask · <kbd>Esc</kbd> close</div>';
+    h += '</nav><div class="keys"><kbd>⌘K</kbd> jump · <kbd>/</kbd> ask · <kbd>Esc</kbd> close · <a href="#" data-tour="0" class="guide-link">Guide</a></div>';
     return '<aside class="side">' + h + "</aside>";
   }
 
@@ -166,8 +219,9 @@
       var d = ix.docs[m.doc];
       h += '<div class="reply locked"><div class="private-note" style="color:var(--lock)">◌ Only visible to you</div><p>There is a document on this, <b>' + esc(d.title) + "</b>, but it isn't shared with you, so I can't use it. " + esc(U[m.owner].name) + " owns it and can tell you what you're able to know.</p></div>";
     } else {
-      var g = S.gaps.filter(function (x) { return x.question === m.question && x.asker === m.asker; })[0];
-      h += '<div class="reply unknown"><p>I couldn\'t find this written down anywhere I can read. I\'ve asked <b>' + esc(U[m.owner].name) + "</b>, and the answer will be added so the next person gets it straight away.</p>" + (g ? '<a class="src" href="#gap/' + g.id + '">Knowledge gap ' + g.id + " · " + esc(g.state) + "</a>" : "") + "</div>";
+      var g = S.gaps.filter(function (x) { return x.id === m.gap; })[0] || S.gaps.filter(function (x) { return x.question === m.question && x.asker === m.asker; })[0];
+      h += '<div class="reply unknown"><p>' + (m.gap_merged && g ? "Others have asked this too and it isn\'t written down yet. I\'ve added you to the question <b>" + esc(U[g.owner] ? U[g.owner].name : g.owner) + "</b> already has: " + demand(g) + " people are waiting, and you\'ll get the answer when it\'s published." :
+        "I couldn\'t find this written down anywhere I can read. I\'ve asked <b>" + esc(U[m.owner].name) + "</b>, and the answer will be added so the next person gets it straight away.") + "</p>" + (g ? '<a class="src" href="#gap/' + g.id + '">Knowledge gap ' + g.id + " · " + esc(g.state) + "</a>" : "") + "</div>";
     }
     return h;
   }
@@ -244,7 +298,8 @@
     lanes.forEach(function (l) {
       var items = S.gaps.filter(function (g) { return l[0] === "done" ? (g.state === "published" || g.state === "dismissed") : g.state === l[0]; });
       h += '<div class="lane"><h4>' + l[1] + "<span>" + items.length + "</span></h4>" + items.map(function (g) {
-        return '<a class="card' + (g.id === sel ? " on" : "") + '" href="#gap/' + g.id + '"><q>' + esc(g.question) + "</q><small>" + g.id + " · " + esc(g.kind) + "</small><small>Asked by " + esc(first(g.asker)) + (g.channel ? " in #" + esc(g.channel) : " in a DM") + "</small><small>Owner: " + esc(U[g.owner].name) + "</small></a>";
+        var n = demand(g);
+        return '<a class="card' + (g.id === sel ? " on" : "") + '" href="#gap/' + g.id + '">' + (n > 1 ? '<span class="asked" title="People waiting for this answer">×' + n + "</span>" : "") + "<q>" + esc(g.question) + "</q><small>" + g.id + " · " + esc(g.kind) + "</small><small>Asked by " + esc(first(g.asker)) + (g.channel ? " in #" + esc(g.channel) : " in a DM") + "</small><small>Owner: " + esc(U[g.owner].name) + "</small></a>";
       }).join("") + (items.length ? "" : '<small style="color:var(--muted);padding:4px">Nothing here.</small>') + "</div>";
     });
     h += "</div>";
@@ -260,6 +315,8 @@
     if (!g) return '<div class="panel">Gap not found.</div>';
     var h = '<div class="panel"><span class="pill ' + (g.state === "published" ? "ok" : g.state === "dismissed" ? "grey" : "warn") + '">' + esc(g.state) + "</span><h3>" + esc(g.question) + "</h3>";
     h += '<div style="color:var(--muted);font-size:12.5px">' + g.id + " · " + esc(g.kind) + " · asked by " + esc(U[g.asker].name) + (g.channel ? " in #" + esc(g.channel) : " in a DM") + "</div>";
+    var others = asksOf(g).slice(1);
+    if (others.length) h += '<div class="also"><b>Also asked</b>' + others.map(function (a) { return "<div>" + av(a.asker) + " <span>" + esc(a.question) + "</span>" + (a.similarity ? ' <small class="mono">match ' + a.similarity.toFixed(2) + "</small>" : "") + "</div>"; }).join("") + "</div>";
     var no = function (a) { return allowed(g, a, S.as); };
     if (g.state === "open" || g.state === "assigned" || g.state === "answered") {
       h += '<div class="row"><label>Owner</label><select id="gap-to">' + Object.keys(U).filter(function (u) { return u !== "dev"; }).map(function (u) { return '<option value="' + u + '"' + (u === g.owner ? " selected" : "") + ">" + esc(U[u].name) + "</option>"; }).join("") + '</select><button class="btn" data-gap="assign" ' + (no("assign") ? "disabled" : "") + ">Assign</button></div>";
@@ -283,6 +340,31 @@
     return h;
   }
 
+  function demandView(arg) {
+    var hs = health(), flagged = hs.filter(function (h) { return h.flagged; }), live = ranked(), maxN = Math.max.apply(null, live.map(demand).concat([1]));
+    var owners = Object.keys(U).filter(function (u) { return digestFor(u, hs); }), who = owners.indexOf(arg) >= 0 ? arg : owners.indexOf(S.as) >= 0 ? S.as : owners[0];
+    var waiting = live.reduce(function (s, g) { return s + demand(g); }, 0);
+    var h = '<div class="page demand"><h2>Demand</h2><p class="lede">What people asked that the knowledge base couldn\'t answer, ranked by how many are waiting, and the pages people say aren\'t helping. The same question from several people joins one gap instead of five DMs to its owner. Ask “Are dogs allowed in the office?” as Ana in #ask-people-ops and watch the first row grow.</p>';
+    h += '<div class="figs"><div><b>' + live.length + "</b>open gaps</div><div><b>" + waiting + "</b>people waiting for an answer</div><div><b>" + live.filter(function (g) { return demand(g) > 1; }).length + "</b>asked by more than one person</div><div><b" + (flagged.length ? ' class="warnc"' : "") + ">" + flagged.length + "</b>pages flagged by readers</div></div>";
+    h += '<div class="split2"><section><h3>Most asked, not yet answered</h3><ol class="rank">' + live.map(function (g) {
+      var n = demand(g), people = Array.from(new Set(asksOf(g).map(function (a) { return a.asker; })));
+      return '<li><a href="#gap/' + g.id + '"><span class="bar" style="width:' + Math.round(n / maxN * 100) + '%"></span><span class="n">' + n + '</span><span class="q">' + esc(g.question) + '<small>' + g.id + " · " + esc(g.state) + " · owner " + esc(U[g.owner] ? first(g.owner) : g.owner) + (asksOf(g).length > 1 ? " · " + asksOf(g).length + " wordings" : "") + '</small></span><span class="who">' + people.filter(function (p) { return U[p]; }).map(function (p) { return av(p); }).join("") + "</span></a></li>";
+    }).join("") + "</ol>" + (live.length ? "" : '<div class="empty"><h3>Nothing waiting</h3>Every question asked so far has an answer.</div>') + "</section>";
+    h += '<section><h3>Pages people say aren\'t helping</h3>' + (hs.filter(function (x) { return x.flagged || x.stale; }).slice(0, 6).map(function (p) {
+      return '<div class="hp' + (p.flagged ? " bad" : "") + '"><div class="hp-top"><a href="#doc/' + p.doc + '">' + esc(p.title) + '</a><span class="pill ' + (p.flagged ? "lock" : "warn") + '">' + (p.flagged ? "flagged" : "review due") + '</span></div><div class="meter" title="share of reactions that say not helpful or outdated"><i style="width:' + Math.round(p.bad_share * 100) + '%"></i></div><small>' + p.answers + " answers · " + p.helpful + " helpful · " + p.not_helpful + " not helpful · " + p.outdated + " outdated · owner " + esc(first(p.owner)) + "</small>" +
+        (p.evidence.length ? '<ul class="ev">' + p.evidence.slice(0, 3).map(function (e) { return "<li>" + av(e.by) + " " + esc(e.kind.replace("_", " ")) + " on “" + esc(e.question) + "”</li>"; }).join("") + "</ul>" : "") + "</div>";
+    }).join("") || '<div class="empty"><h3>No complaints</h3>Nobody has marked an answer not helpful yet.</div>') + '<p class="small">A page is flagged once ' + HC.min_feedback + " people reacted and at least half say not helpful or outdated. The daily scan gives its owner a review task and one Slack DM a day.</p></section></div>";
+    h += '<h3 style="margin-top:22px">Monday digest</h3><p class="small">One Slack DM per owner per week, instead of a ping per question. Pick an owner:</p><div class="seg">' + owners.map(function (o) { return '<a href="#demand/' + o + '" class="' + (o === who ? "on" : "") + '">' + av(o) + " " + esc(first(o)) + "</a>"; }).join("") + "</div>";
+    if (who) {
+      var dg = digestFor(who, hs);
+      h += '<div class="dm-preview"><div class="msg bot"><span class="av"></span><div><div class="meta"><b>Lantern</b> APP · Monday 08:00 · direct message to ' + esc(U[who].name) + '</div><div class="reply"><p><b>Your week in Lantern</b></p>' +
+        (dg.gaps.length ? "<p>Questions waiting for you:</p><ul>" + dg.gaps.slice(0, 5).map(function (g) { var n = demand(g); return '<li><a href="#gap/' + g.id + '">' + esc(g.question) + "</a>" + (n > 1 ? " <b>· asked by " + n + " people</b>" : "") + ' <span class="pill grey">' + esc(g.state) + "</span></li>"; }).join("") + "</ul>" : "") +
+        (dg.pages.length ? "<p>Pages people say aren't helping:</p><ul>" + dg.pages.map(function (p) { return '<li><a href="#doc/' + p.doc + '">' + esc(p.title) + "</a>: " + esc(p.why) + "</li>"; }).join("") + "</ul>" : "") +
+        (dg.tasks.length ? "<p>Pages to review:</p><ul>" + dg.tasks.slice(0, 5).map(function (r) { return '<li><a href="#doc/' + r.doc + '">' + esc(ix.docs[r.doc].title) + "</a>: " + esc(r.reason) + "</li>"; }).join("") + "</ul>" : "") +
+        '<div class="fb"><button onclick="location.hash=\'#gaps\'">Open the knowledge desk</button></div></div></div></div></div>';
+    }
+    return '<div class="head"><h1>Knowledge desk</h1><span class="topic">Ranked by people waiting · page health from reactions · weekly digest</span></div>' + h + "</div>";
+  }
   function sourcesView() {
     var h = '<div class="page"><h2>Sources and sync</h2><p class="lede">Each source shares documents its own way. The sync maps those people and groups to the company directory. Anything it can\'t map is dropped, so a page is never more visible in Lantern than at the source.</p><div class="sources">';
     D.sync.forEach(function (s) {
@@ -355,6 +437,7 @@
   function mainView() {
     var p = S.main.split("/");
     if (p[0] === "c" && CH[p[1]]) return channelView(p[1]);
+    if (p[0] === "demand") return demandView(p[1]);
     if (p[0] === "gaps" || p[0] === "gap") return gapsView();
     if (p[0] === "sources") return sourcesView();
     if (p[0] === "access") return accessView();
@@ -370,7 +453,8 @@
   function render() {
     var app = $("#app"), keepQ = $("#q") ? $("#q").value : "", focused = document.activeElement && document.activeElement.id === "q";
     app.className = S.pane ? "with-pane" : "";
-    app.innerHTML = sidebar() + "<main>" + mainView() + "</main>" + (S.pane ? docPane() : "");
+    app.className += S.menu ? " menu-open" : "";
+    app.innerHTML = '<button id="menubtn" aria-label="Menu" data-menu>☰</button>' + sidebar() + "<main>" + mainView() + "</main>" + (S.pane ? docPane() : "") + tourHtml();
     var st = $("#stream");
     if (st) st.scrollTop = st.scrollHeight;
     if ($("#q")) { $("#q").value = S.pending ? "" : keepQ; if (focused) $("#q").focus(); }
@@ -378,11 +462,38 @@
     palette();
   }
 
+  // ---------- first-run guide ----------
+  var TOUR = [
+    ["c/ask-people-ops", "maya", "Ask where people already work", "Maya asks in #ask-people-ops. Lantern answers only from pages every member can read, cites the page and opens it beside the chat. Click a suggested question below."],
+    ["dm", "dev", "Same question, different person", "Dev is a contractor. Ask “How many weeks of parental leave do we get?”: he gets the contractor policy, and pages he can't read are named with their owner, never quoted."],
+    ["demand", "ruth", "What nobody could answer", "Unanswered questions join one gap ranked by how many people wait; pages readers mark not helpful get flagged; each owner gets one Monday digest."],
+    ["gaps", "ruth", "Close the loop", "Ruth assigns a gap, the owner writes the answer and picks who may read it, and publishing makes it a source the next person gets."],
+    ["support", null, "Customers on the website", "The chat answers from the public help center only, removes card numbers and emails first, and hands over to a Zendesk ticket when it should."],
+    ["ops/webhooks", null, "The service underneath", "Jobs with retries, signed Slack and Zendesk webhooks, signed outgoing webhooks, API keys, ordered migrations and an audit chain."],
+  ];
+  function store(k, v) { try { if (v === undefined) return localStorage.getItem(k); localStorage.setItem(k, v); } catch (e) { return null; } return null; }
+  if (S.tour === undefined) S.tour = store("lantern-guide") === "done" || /^#(ops|item|doc|gap|support|tickets|demand|gaps|evals|access|audit|settings|sources)/.test(location.hash) ? -1 : 0;
+  function tourHtml() {
+    if (S.tour < 0) return "";
+    var t = TOUR[S.tour];
+    return '<div class="guide" role="dialog" aria-label="Guide"><small>Guide · ' + (S.tour + 1) + " of " + TOUR.length + "</small><h3>" + esc(t[2]) + "</h3><p>" + esc(t[3]) + '</p><div class="row"><button class="btn" data-tour="skip">' + (S.tour === TOUR.length - 1 ? "Done" : "Skip") + "</button>" +
+      (S.tour > 0 ? '<button class="btn" data-tour="' + (S.tour - 1) + '">Back</button>' : "") + (S.tour < TOUR.length - 1 ? '<button class="btn pri" data-tour="' + (S.tour + 1) + '">Next</button>' : "") + "</div></div>";
+  }
+  function tourGo(i) {
+    if (i === "skip") { S.tour = -1; store("lantern-guide", "done"); render(); return; }
+    S.tour = +i;
+    var t = TOUR[S.tour];
+    if (t[1]) S.as = t[1];
+    S.pane = null;
+    go(t[0] + (t[1] ? "?as=" + t[1] : ""));
+    render();
+  }
+
   // ---------- palette ----------
   function items() {
     var out = Object.keys(CH).map(function (c) { return ["#" + c, "channel", "#c/" + c]; });
     out.push(["Lantern", "direct message", "#dm"]);
-    [["Knowledge gaps", "gaps"], ["Sources and sync", "sources"], ["Who can read what", "access"], ["Evals", "evals"], ["Answer settings", "settings"], ["Audit log", "audit"], ["Website chat", "support"], ["Support inbox", "tickets"], ["Operations", "ops"]].forEach(function (x) { out.push([x[0], "desk", "#" + x[1]]); });
+    [["Demand", "demand"], ["Knowledge gaps", "gaps"], ["Sources and sync", "sources"], ["Who can read what", "access"], ["Evals", "evals"], ["Answer settings", "settings"], ["Audit log", "audit"], ["Website chat", "support"], ["Support inbox", "tickets"], ["Operations", "ops"]].forEach(function (x) { out.push([x[0], "desk", "#" + x[1]]); });
     ix.order.forEach(function (id) { if (canRead(S.as, id)) out.push([ix.docs[id].title, srcName(ix.docs[id].source), "#doc/" + id]); });
     return out;
   }
@@ -421,8 +532,12 @@
     }
   });
   document.addEventListener("click", function (e) {
-    var t = e.target.closest("[data-ask],[data-fb],[data-close],[data-gap],[data-share],[data-share-save]");
+    var nav = e.target.closest(".nav a");
+    if (nav && S.menu) { S.menu = false; }
+    var t = e.target.closest("[data-ask],[data-fb],[data-close],[data-gap],[data-share],[data-share-save],[data-tour],[data-menu]");
     if (!t) return;
+    if (t.dataset.tour !== undefined) { e.preventDefault(); tourGo(t.dataset.tour); return; }
+    if (t.hasAttribute("data-menu")) { S.menu = !S.menu; render(); return; }
     if (t.dataset.ask) { ask(t.dataset.ask); return; }
     if (t.dataset.fb) { var p = t.dataset.fb.split("|"); feedback(p[0], p[1]); return; }
     if (t.hasAttribute("data-close")) { S.pane = null; go(S.main); render(); return; }
