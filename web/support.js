@@ -27,19 +27,21 @@
       RED.forEach(function (p) { if (text.match(p[0])) { found.push(p[1].replace(/[\[\]]/g, "")); text = text.replace(p[0], p[1]); } });
       return [text, found];
     }
-    function reply(text) {
+    function reply(text, ix) {
       var r = redact(text), clean = r[0], base = { clean: clean, redacted: r[1] };
       function o(x) { return Object.assign({}, base, x); }
       if (RX.thanks.test(clean)) return o({ kind: "close", text: "Glad that helped. Ask any time." });
       if (RX.inject.test(clean)) return o({ kind: "refused", text: "I can only help with Fernhill Dispatch, from our public help center." });
-      if (RX.human.test(clean)) return o({ kind: "handoff", priority: "normal", reason: "asked for a person", text: "I'll pass this to our support team now. They'll reply by email, usually within 4 working hours." });
+      if (RX.human.test(clean)) return o({ kind: "handoff", priority: "normal", reason: "asked for a person", text: "I'll pass this to our support team now. They'll reply by email, usually within " + hours() + " working hours." });
       if (RX.urgent.test(clean)) return o({ kind: "handoff", priority: "high", reason: "refund, cancellation or complaint", text: "I'm handing this to a person on our billing team, marked urgent. They'll reply by email today." });
       if (RX.account.test(clean)) return o({ kind: "handoff", priority: "normal", reason: "about their own account, which the assistant can't see", text: "That needs someone who can look at your account. I've passed it to our support team with this conversation." });
       var q = clean + " " + Object.keys(R.words).filter(function (k) { return new RegExp("\\b" + k, "i").test(clean); }).map(function (k) { return R.words[k]; }).join(" ");
-      var d = E.decide(help, q, function () { return true; }, Object.assign({}, D.engine.defaults, R.settings));
-      if (d.decision === "answer") { var doc = help.docs[d.doc]; return o({ kind: "answer", text: d.text, article: doc.id, title: doc.title, chunks: d.chunks, stale: d.stale }); }
+      var d = E.decide(ix || help, q, function () { return true; }, Object.assign({}, D.engine.defaults, R.settings));
+      if (d.decision === "answer") { var doc = (ix || help).docs[d.doc]; return o({ kind: "answer", text: d.text, article: doc.id, title: doc.title, chunks: d.chunks, stale: d.stale }); }
       return o({ kind: "handoff", priority: "low", reason: "not in the help center", gap: true, text: "I couldn't find that in our help center, so I've asked the support team. They'll reply by email." });
     }
+
+    function hours() { return L.settings.reply_target_hours || (SV.settings || {}).reply_target_hours || 4; }
 
     function convs() {
       var rec = SV.conversations.map(function (c) { return Object.assign({}, c, { local: false }); });
@@ -205,7 +207,7 @@
     });
     }
 
-    return { support: supportView, tickets: ticketsView, ops: opsView, reply: reply, open: function () { return SV.tickets.filter(function (t) { return t.status !== "solved"; }).length; } };
+    return { support: supportView, tickets: ticketsView, ops: opsView, reply: reply, redact: redact, open: function () { return SV.tickets.filter(function (t) { return t.status !== "solved"; }).length; } };
   }
   if (typeof module !== "undefined" && module.exports) module.exports = { make: make };
   else root.LanternSupport = { make: make };

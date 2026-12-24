@@ -36,12 +36,13 @@ def demo():
     r = evals.run()
     print(f"\nEvals: {r['passed']}/{r['total']} questions behave as expected; leak sweep: {r['probes']} probes, {len(r['leaks'])} leaks;"
           f" model drafts rejected by code: {len(r['drafts_rejected'])}.")
-    print(f"Gap merging: {r['merge']['right']}/{r['merge']['total']} question pairs right; page health: {r['health']['right']}/{r['health']['total']} planted pages right.")
+    print(f"Gap merging: {r['merge']['right']}/{r['merge']['total']} question pairs right; page health: {r['health']['right']}/{r['health']['total']} planted pages right; "
+          f"contradictions: {r['conflicts']['right']}/{r['conflicts']['total']} sentence pairs right.")
     return 0 if ok(r) else 1
 
 
 def ok(r):
-    return r["passed"] == r["total"] and not r["leaks"] and not r["merge"]["wrong"] and not r["health"]["wrong"]
+    return r["passed"] == r["total"] and not r["leaks"] and not r["merge"]["wrong"] and not r["health"]["wrong"] and not r["conflicts"]["wrong"]
 
 
 def worker(once=False, interval=5.0):

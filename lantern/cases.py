@@ -69,3 +69,17 @@ HEALTH_CASES = [
     ("mostly helpful", [("a", "helpful"), ("b", "helpful"), ("c", "not_helpful")], False),
     ("no reactions", [], False),
 ]
+
+# Two sentences from two pages: do they contradict each other? Used by the evals (evidence.disagree).
+CONFLICT_CASES = [
+    ("Meals on business travel are covered at EUR 55 per day.", "The allowance for meals on business travel is EUR 50 per day.", True),
+    ("Submit receipts for expenses within 30 days of the cost.", "Send the receipt for each expense within two weeks of the cost.", True),
+    ("Every change to main needs two approving reviews.", "A change to main needs one approving review.", True),
+    ("Reimbursed expenses are paid within 30 days.", "Reimbursed expenses are paid within one month.", False),
+    ("Hotels are capped at EUR 160 per night.", "Meals are capped at EUR 55 per day.", False),
+    ("The primary caregiver gets 20 weeks of parental leave.", "The secondary caregiver gets 6 weeks of parental leave.", False),
+    ("Hotels in London are capped at EUR 220 per night.", "Hotels in Berlin are capped at EUR 160 per night.", False),
+    ("Employees get 25 days of paid leave.", "Contractors get 10 days of paid leave.", False),
+    ("Access is renewed every 90 days.", "Payslips appear two working days before pay day.", False),
+    ("A discount above 20% needs the CFO.", "A discount above 15% needs the CFO.", True),
+]

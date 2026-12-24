@@ -54,7 +54,8 @@ def tokenize(text):
 
 
 class Index:
-    def __init__(self, docs=None):
+    def __init__(self, docs=None, overruled=None, both_right=()):
+        self.overruled, self.both_right = overruled or {}, set(both_right)  # rulings, see evidence.py
         self.docs = {d["id"]: d for d in (docs if docs is not None else corpus.DOCS)}
         self.build()
 
@@ -63,7 +64,7 @@ class Index:
         self.build()
 
     def build(self):
-        chunks, tf, df = corpus.chunks(list(self.docs.values())), [], {}
+        chunks, tf, df = corpus.chunks(list(self.docs.values()), self.overruled), [], {}
         for c in chunks:
             toks = tokenize(c["search"])
             counts = {}
@@ -73,9 +74,15 @@ class Index:
             for t in counts:
                 df[t] = df.get(t, 0) + 1
         n = len(chunks)
-        self.chunks, self.tf = chunks, tf
+        self.chunks, self.tf, self._conflicts = chunks, tf, None
         self.avgdl = sum(l for _, l in tf) / n if n else 1.0
         self.idf = {t: math.log(1 + (n - f + 0.5) / (f + 0.5)) for t, f in df.items()}
+
+    def conflicts(self):
+        if self._conflicts is None:
+            from . import evidence
+            self._conflicts = evidence.conflicts(list(self.docs.values()), self.overruled, self.both_right)
+        return self._conflicts
 
     def score(self, q_terms, i):
         counts, dl = self.tf[i]
@@ -135,6 +142,15 @@ def extract(chunk, q_terms):
     return " ".join(sents[i] for i in keep)
 
 
+def disputed(index, chunk, text, can_see):
+    """The conflict behind this answer, if the sentence it uses is contradicted by another page these readers can see."""
+    for c in index.conflicts():
+        for mine, other in ((c["keep"], c["drop"]), (c["drop"], c["keep"])):
+            if mine["chunk"] == chunk and mine["sentence"] in text and can_see(other["doc"]):
+                return c
+    return None
+
+
 def decide(index, question, can_see, settings=None):
     """can_see(doc_id) -> bool for the people who will read the answer."""
     settings = {**DEFAULTS, **(settings or {})}
@@ -144,20 +160,37 @@ def decide(index, question, can_see, settings=None):
     best = top[0] if top else None
     # Only current documents can carry an answer; archived ones may be shown as context.
     if best and strong(best, settings):
-        chunk = chunk_by_id[best["chunk"]]
-        doc = index.docs[best["doc"]]
-        cites = [best["chunk"]]
+        from . import evidence
+        text = extract(chunk_by_id[best["chunk"]], q_terms)
+        retrieved = [h["chunk"] for h in hits[: settings["top_k"]]]
+        c, conflict, use, avoid = disputed(index, best["chunk"], text, can_see), None, best["chunk"], None
+        if c:
+            # The best match may be the page that is wrong: a settled conflict answers from the winner.
+            here, there = (c["keep"], c["drop"]) if c["settled"] or c["keep"]["chunk"] == use else (c["drop"], c["keep"])
+            if here["chunk"] != use:
+                use, text = here["chunk"], extract(chunk_by_id[here["chunk"]], q_terms)
+                if here["sentence"] not in text:
+                    text = here["sentence"]
+                retrieved = [use] + [r for r in retrieved if r != use][: settings["top_k"] - 1]
+            avoid = there["doc"]
+            conflict = {"id": c["id"], "settled": c["settled"], "rule": c["rule"], "decider": c["decider"], "value": here["value"],
+                        "other": there["doc"], "other_chunk": there["chunk"], "other_value": there["value"]}
+        doc_id = use.split("#")[0]
+        doc = index.docs[doc_id]
+        cites = [use]
         for h in top[1:settings["top_k"]]:
-            if h["doc"] != best["doc"] and strong(h, settings) and h["score"] >= best["score"] * 0.8:
+            if h["doc"] not in (doc_id, best["doc"], avoid) and strong(h, settings) and h["score"] >= best["score"] * 0.8:
                 cites.append(h["chunk"])
                 break
-        older = [h["doc"] for h in hits if index.docs[h["doc"]].get("superseded_by") == best["doc"]]
-        return {
-            "decision": "answer", "doc": best["doc"], "chunks": cites, "terms": q_terms,
-            "text": extract(chunk, q_terms), "stale": doc["review_by"] < corpus.NOW,
+        older = [h["doc"] for h in hits if index.docs[h["doc"]].get("superseded_by") == doc_id]
+        out = {
+            "decision": "answer", "doc": doc_id, "chunks": cites, "terms": q_terms,
+            "text": text, "stale": doc["review_by"] < corpus.NOW,
             "superseded_seen": sorted(set(older)), "owner": doc["owner"],
-            "retrieved": [h["chunk"] for h in hits[: settings["top_k"]]],
+            "retrieved": retrieved, "conflict": conflict,
         }
+        out["confidence"], out["why"] = evidence.confidence(out, best, settings)
+        return out
     # Not answerable from what these readers can see. Is there something they cannot see?
     _, hidden = index.search(question, lambda d: not can_see(d), settings)
     hidden = [h for h in hidden if strong(h, settings) and not index.docs[h["doc"]].get("superseded_by")]

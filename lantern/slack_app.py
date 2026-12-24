@@ -58,6 +58,12 @@ def blocks(ws, msg):
         text = mrkdwn(msg["text"])
         b = [{"type": "section", "text": {"type": "mrkdwn", "text": text}},
              {"type": "context", "elements": [{"type": "mrkdwn", "text": "Sources: " + source_line(ws, msg["chunks"])}]}]
+        c = msg.get("conflict")
+        if c:
+            other = mrkdwn(ws.index.docs[c["other"]]["title"])
+            b.append({"type": "context", "elements": [{"type": "mrkdwn", "text": (
+                f"{other} says {mrkdwn(c['other_value'])}. This is the page that counts." if c["settled"] else
+                f"Not settled: {other} says {mrkdwn(c['other_value'])}. {who[c['decider']]['name']} decides which one is right.")}]})
         if msg.get("stale"):
             b.append({"type": "context", "elements": [{"type": "mrkdwn", "text": f"This page is past its review date. I've let {who[msg['owner']]['name']} know."}]})
         if msg.get("superseded_seen"):
@@ -141,6 +147,9 @@ class Handler:
         text = " ".join(w for w in ev.get("text", "").split() if not w.startswith("<@"))
         if ev["type"] == "app_mention":
             return 200, self.mention(user, text, ev)
+        if ev["type"] == "message" and ev.get("thread_ts") and ev.get("channel_type") != "im" and not ev.get("subtype"):
+            kept = self.ws.thread_reply(ev["channel"], ev["thread_ts"], user, text, ev.get("ts")) if text else None
+            return 200, {"kept": kept["id"]} if kept else {}
         if ev["type"] == "message" and ev.get("channel_type") == "im":
             msg = self.ws.ask(user, text)
             return 200, reply(self.ws, msg, ev["channel"])
@@ -152,6 +161,8 @@ class Handler:
         channel = CHANNEL_IDS.get(ev["channel"])
         known = channel is not None and user in corpus.CHANNELS[channel]["members"]
         msg = self.ws.ask(user, text, channel if known else None)
+        if known and msg.get("gap") and ev.get("ts"):  # what people answer under the question is kept with it
+            self.ws.link_thread(msg["gap"], ev["channel"], ev["ts"])
         out = reply(self.ws, msg, ev["channel"], private=not known)
         out["thread_ts"] = ev.get("ts")
         return out
@@ -191,6 +202,12 @@ def bolt_app(ws):  # pragma: no cover - needs real Slack credentials
             return
         method = out.pop("method")
         getattr(client, method.replace(".", "_"))(**out)
+
+    @app.event("message")
+    def message(event, client):
+        out = h.event({**event, "type": "message"})[1]
+        if "method" in out:
+            getattr(client, out.pop("method").replace(".", "_"))(**out)
 
     @app.command("/ask")
     def ask(ack, command, respond):

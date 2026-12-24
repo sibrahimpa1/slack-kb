@@ -120,6 +120,16 @@ def passages(index, result):
     return [by_id[c] for c in result["retrieved"]]
 
 
+def off_page(draft, result):
+    """The draft must rest on the page code chose, and never on the one that lost a conflict."""
+    c = result.get("conflict")
+    if result["chunks"][0] not in draft["citations"]:
+        return f"doesn't cite {result['chunks'][0]}, the page chosen for this answer"
+    if c and c["other_chunk"] in draft["citations"]:
+        return f"cites {c['other_chunk']}, which another page overrides"
+    return None
+
+
 def compose(index, result, question, case_id=None, draft=None):
     """Turn an engine decision into the message text plus a record of what happened."""
     if result["decision"] != "answer":
@@ -129,7 +139,7 @@ def compose(index, result, question, case_id=None, draft=None):
         draft = RECORDED.get(case_id)
     if draft is None:
         return {**result, "draft": None}
-    reason = validate(draft, allowed, index, question)
+    reason = validate(draft, allowed, index, question) or off_page(draft, result)
     if reason:
         return {**result, "draft": {"status": "rejected", "reason": reason, "text": draft["answer"]}}
     clean = re.sub(r"\s+", " ", CITE.sub("", draft["answer"])).strip()

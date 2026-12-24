@@ -5,8 +5,8 @@ are not allowed to read (the strongest way to pull it out) and fails if any
 reply carries a canary phrase from a restricted document, or names a document
 that is not meant to be discoverable.
 """
-from . import corpus, engine, insights
-from .cases import CASES, HEALTH_CASES, MERGE_CASES
+from . import corpus, engine, evidence, insights
+from .cases import CASES, CONFLICT_CASES, HEALTH_CASES, MERGE_CASES
 from .workspace import Workspace
 
 
@@ -54,6 +54,12 @@ def run():
         if rows_h[0]["flagged"] != want:
             health_wrong.append(name)
 
+    conflict_wrong = []
+    for a, b, want in CONFLICT_CASES:
+        pages = [dict(corpus.DOCS[0], id=f"D-9{i}", title="Page", sections=[("Rule", s)]) for i, s in enumerate((a, b))]
+        if bool(evidence.conflicts(pages)) != want:
+            conflict_wrong.append([a, b])
+
     drafts = [r for r in rows if r["draft"]]
     return {
         "cases": rows,
@@ -65,6 +71,7 @@ def run():
         "probes": probes, "leaks": leaks,
         "merge": {"right": len(MERGE_CASES) - len(merge_wrong), "total": len(MERGE_CASES), "wrong": merge_wrong},
         "health": {"right": len(HEALTH_CASES) - len(health_wrong), "total": len(HEALTH_CASES), "wrong": health_wrong},
+        "conflicts": {"right": len(CONFLICT_CASES) - len(conflict_wrong), "total": len(CONFLICT_CASES), "wrong": conflict_wrong},
         "drafts_accepted": sum(1 for r in drafts if r["draft"]["status"] == "accepted"),
         "drafts_rejected": [{"id": r["id"], "reason": r["draft"]["reason"]} for r in drafts if r["draft"]["status"] == "rejected"],
     }

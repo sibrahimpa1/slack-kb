@@ -7,6 +7,8 @@ to storage, background jobs, roles, an audit log and the integrations:
     Slack question ──▶ answer or gap ──▶ gap.notify (Slack DM to the owner)
     website chat ──▶ answer, or handoff ──▶ ticket.create (Zendesk, one per conversation) ──▶ slack.post
     Zendesk webhook (ticket solved) ──▶ conversation closed
+    source.sync found wider sharing ──▶ held for the page owner; narrower sharing applies at once
+    gaps.overdue (hourly) ──▶ the question moves to the next person who may know
     health.scan (daily) ──▶ review task + Slack DM to the page owner
     digest.weekly ──▶ digest.send (one Slack DM per owner per week)
     gap.published, ticket.created, page.flagged ──▶ webhook.deliver (signed, to the client's endpoints)
@@ -30,7 +32,7 @@ import re
 import secrets
 import time
 
-from . import answer, connectors, corpus, insights, support
+from . import answer, connectors, corpus, engine, insights, publishing, routing, sharing, support
 from .platform.access import ApiKeys, RateLimit, Webhooks, same, sign
 from .platform.adapters import Mock, pick
 from .platform.audit import Audit
@@ -59,10 +61,10 @@ PERMISSIONS = {
     "webhooks.manage": ["Knowledge admin"],
 }
 
-EVENTS = ("gap.published", "ticket.created", "page.flagged")
+EVENTS = ("gap.published", "ticket.created", "page.flagged", "sharing.held")
 
 DEFAULT_SETTINGS = {"widget_enabled": True, "escalation_channel": "#support-escalations", "ticket_system": "zendesk",
-                    "store_question_text": True, "sync_every_minutes": 30, "reply_target_hours": 4,
+                    "store_question_text": True, "sync_every_minutes": 30, "reply_target_hours": 4, "answer_within_hours": 24,
                     "digest_weekday": 0, "digest_hour": 8, "health_min_feedback": 2, "chat_per_minute": 12}
 
 ENV = {"confluence": ["CONFLUENCE_URL", "CONFLUENCE_TOKEN"], "drive": ["GOOGLE_SERVICE_ACCOUNT_JSON"], "notion": ["NOTION_TOKEN"],
@@ -71,7 +73,7 @@ ENV = {"confluence": ["CONFLUENCE_URL", "CONFLUENCE_TOKEN"], "drive": ["GOOGLE_S
        "webhooks": ["LANTERN_WEBHOOK_SECRET"]}
 
 INTEGER_SETTINGS = {"sync_every_minutes": (5, 1440), "chat_per_minute": (1, 600), "health_min_feedback": (1, 50),
-                    "digest_hour": (0, 23), "digest_weekday": (0, 6), "reply_target_hours": (1, 168)}
+                    "digest_hour": (0, 23), "digest_weekday": (0, 6), "reply_target_hours": (1, 168), "answer_within_hours": (1, 336)}
 ANSWER_SETTINGS = ("answer_threshold", "min_terms", "hint_restricted")  # kept by the workspace
 TICKET_STATES = ("open", "pending", "solved", "closed")
 SESSION_ID = re.compile(r"[A-Za-z0-9_-]{1,64}")
@@ -155,7 +157,7 @@ class Service:
         users["ivy"] = {"name": "Ivy Chen", "role": "Auditor"}
         self.roles = Roles(users, PERMISSIONS)
         self.ws = Workspace()
-        self.help = support.index()
+        self.source_acl = {}  # the mock sources' own state: sharing edited there since the pages were written
         self.keys = ApiKeys(self.s, self.roles)
         self.limits = RateLimit(self.s.clock, per_minute=int(os.environ.get("LANTERN_RATE_PER_MINUTE") or 120))
         self.chat_limits = RateLimit(self.s.clock, per_minute=int(self.s.setting("chat_per_minute") or DEFAULT_SETTINGS["chat_per_minute"]))
@@ -187,11 +189,18 @@ class Service:
         the index), then questions, gaps and review tasks. A fresh database keeps the workspace's defaults."""
         ws, seen = Workspace(), self.s.data_version()
         for d in sorted(self.s.list("faq"), key=lambda r: r["id"]):
-            ws.index.docs[d["id"]] = _clean(d)
+            (ws.help if d["groups"] == ["public"] else ws.index).docs[d["id"]] = _clean(d)
         for row in self.s.list("sharing"):
             if row["doc"] in ws.index.docs:
                 ws.index.docs[row["doc"]]["groups"] = list(row["groups"])
+        for coll in ("rulings", "held", "dates"):
+            getattr(ws, coll).update({r["id"] if coll == "rulings" else r["doc"]: _clean(r) for r in self.s.list(coll)})
+        for d, r in ws.dates.items():
+            if d in ws.index.docs:
+                ws.index.docs[d]["review_by"] = r["review_by"]
+        ws.apply_rulings()
         ws.index.build()
+        ws.help.build()
         num = lambda r: int(r["id"].split("-")[1])  # noqa: E731
         ws.messages = [_clean(r) for r in sorted(self.s.list("messages"), key=num)]
         stored = self.s.list("gaps")
@@ -220,7 +229,19 @@ class Service:
                     ids.discard(it["id"])
                     if not ids:
                         break
+        for coll, id in sorted(self.ws.touched):
+            if coll in ("rulings", "held", "dates"):
+                row = getattr(self.ws, coll).get(id)
+                if row is None:
+                    self.s.delete(coll, id)
+                else:
+                    self.s.put(coll, id, _plain(row), status=row.get("state", "current"))
         self.ws.touched.clear()
+
+    @property
+    def help(self):
+        """The customers' index: help-center articles and answers published from customers' questions."""
+        return self.ws.help
 
     @contextlib.contextmanager
     def tx(self):
@@ -264,9 +285,12 @@ class Service:
             if src == "zendesk_guide":
                 res = {"docs": len(self.help.docs), "warnings": []}
             else:
-                r = connectors.sync(src)
+                r = connectors.sync(src, self.source_acl)
                 res = {"docs": len(r["docs"]), "warnings": r["warnings"]}
             with self.tx():
+                for d in r["docs"] if src != "zendesk_guide" else ():
+                    if d["doc"] in self.source_acl:
+                        self.sharing_change(src, d["doc"], d["groups"])
                 self.s.put("sources", src, {"source": src, **res, "synced_at": self.s.clock()}, status="ok")
                 for w in res["warnings"]:
                     self.audit.record("system", "source.unmapped_sharing", w["doc"], {"source": src, "principals": w["principals"]})
@@ -343,6 +367,22 @@ class Service:
         def dm(p, job):
             return self.adapters["slack"].call("dm", user=p["user"], text=p["text"])
 
+        @j.handler("gaps.overdue")
+        def overdue(p, job):
+            moved = []
+            with self.tx() as ws:
+                now = self.s.clock()
+                for g in ws.gaps:
+                    if g["state"] not in ("open", "assigned") or not g.get("due") or g["due"] > now:
+                        continue
+                    was, to = g["owner"], ws.escalate(g["id"])
+                    self._due(g, again=to is not None)
+                    self.audit.record("system", "gap.escalated", g["id"], {"from": was, "to": to})
+                    if to:
+                        self.jobs.enqueue("gap.notify", {"gap": g["id"], "owner": to, "question": g["question"]}, key=f"gap:{g['id']}:{to}")
+                        moved.append([g["id"], to])
+            return {"moved": moved}
+
         @j.handler("digest.weekly")
         def weekly(p, job):
             health, ws = self.health(), self.desk()
@@ -406,6 +446,7 @@ class Service:
                 if m.get("gap_merged"):  # same question as an open gap: no second DM, the owner sees the demand
                     self.audit.record("system", "gap.asked_again", g["id"], {"message": m["id"], "demand": insights.demand(g)})
                 else:
+                    self._due(g)
                     self.jobs.enqueue("gap.notify", {"gap": g["id"], "owner": g["owner"], "question": question}, key=f"gap:{g['id']}")
         return m
 
@@ -431,23 +472,207 @@ class Service:
                 current = self._version("gaps", gap_id)
                 if expect_version is not None and int(expect_version) != current:
                     raise Conflict(f"gap {gap_id} changed (version {current}, you had {expect_version}); reload it")
+                doc_id = ws.gap(gap_id).get("doc")
                 g = ws.move(gap_id, who, action, **kw)
+                if action in ("assign", "reopen"):
+                    self._due(g)
+                if action == "assign":
+                    self.jobs.enqueue("gap.notify", {"gap": gap_id, "owner": g["owner"], "question": g["question"]}, key=f"gap:{gap_id}:{g['owner']}")
+                if action == "retract":
+                    self.s.delete("faq", doc_id)
                 if action == "publish":
-                    doc = ws.index.docs[g["doc"]]
+                    doc = (ws.help if g["kind"] == "help center gap" else ws.index).docs[g["doc"]]
                     self.s.put("faq", doc["id"], _plain(doc), status="published")
+                    self._tell_askers(ws, g)
                     self.emit("gap.published", {"gap": gap_id, "doc": doc["id"], "title": doc["title"], "groups": doc["groups"], "owner": g["owner"]}, key=gap_id)
                 self._save()
-                self.audit.record(who, f"gap.{action}", gap_id, {"state": g["state"]}, role=role)
+                over = {"override": g["override"]} if action == "publish" and g.get("override") else {}
+                self.audit.record(who, f"gap.{action}", gap_id, {"state": g["state"], **over}, role=role)
                 return dict(g, version=self._version("gaps", gap_id))
         except Denied as e:  # recorded after the rollback, or the refusal would be undone with the change
             self.audit.record(who, "denied", gap_id, {"action": action, "why": str(e)}, role=role)
             raise
 
-    def close_review(self, who, review_id, note=""):
+    def _due(self, g, again=True):
+        """When the question moves on if nobody has answered. Customers' questions have their own ticket deadline."""
+        g["due"] = self.s.clock() + self.s.setting("answer_within_hours") * 3600 if again and g["kind"] != "help center gap" else None
+        self.ws.touched.add(("gaps", g["id"]))
+
+    def _tell_askers(self, ws, g):
+        """The people who were told they'd get the answer get it, if they are among its readers."""
+        for u in sorted({a["asker"] for a in g["asks"]}):
+            if u in corpus.USERS and g["kind"] != "help center gap" and engine.can_read(ws.index, corpus.USERS[u]["groups"], g["doc"]):
+                self.jobs.enqueue("slack.dm", {"user": u, "text": f"You asked: {mrkdwn(g['question'])}\n{mrkdwn(g['answer'])}"},
+                                  key=f"answered:{g['id']}:{u}:{len(g['history'])}")
+
+    # ---------- answering a gap ----------
+    def _gap_for(self, who, gap_id):
+        ws = self.desk()
+        g = ws.gap(gap_id)
+        if who != g["owner"] and not self.roles.can(who, "gap.manage"):
+            raise Forbidden("only the owner or a knowledge admin can see this question")
+        return ws, g
+
+    def experts(self, who, gap_id):
+        self.roles.require(who, "gap.manage")  # the reasons name pages and colleagues' answers
+        ws, g = self._gap_for(who, gap_id)
+        cs = routing.candidates(ws.index, g["question"], ws.gaps, ws.users, g["asker"], g.get("tried", ()))
+        for c in cs:  # a page this admin may not open is not named to them
+            c["why"] = [w if "doc" not in w or self.knows(who, w["doc"]) else {"kind": "owns", "points": w["points"]} for w in c["why"]]
+        return cs
+
+    def thread_reply(self, who, gap_id, text):
+        with self.tx() as ws:
+            _, g = self._gap_for(who, gap_id)
+            ws.add_reply(gap_id, who, text)
+            self.audit.record(who, "gap.replied", gap_id, {"chars": len(text)}, role=self.roles.user(who)["role"])
+        return g["thread"]
+
+    def draft(self, who, gap_id):
+        """An answer put together from what people wrote in the thread, each sentence with the message it is from."""
+        _, g = self._gap_for(who, gap_id)
+        return {"thread": g.get("thread", []), **publishing.draft_from_thread(g.get("thread", []), g["asker"])}
+
+    def check(self, who, gap_id, text=None, groups=None):
+        """What publishing would do. Colleagues' questions and pages the caller can't open are counted, not quoted."""
+        ws, g = self._gap_for(who, gap_id)
+        if text is not None and (not isinstance(text, str) or len(text) > 5000):
+            raise ValueError("an answer is text of up to 5000 characters")
+        if groups is not None and (not isinstance(groups, list) or any(not isinstance(x, str) or x not in corpus.GROUPS for x in groups)):
+            raise ValueError("readers must be groups from the directory")
+        r = _plain(ws.publish_check(g, text, groups))
+        mine = corpus.USERS.get(who, {"groups": []})["groups"]
+        sees = lambda d: d.startswith("FAQ-") or engine.can_read(ws.index, mine, d)  # noqa: E731
+        for x in r["leaks"]:
+            if not sees(x["doc"]):
+                x.update(doc=None, source=None)
+        r["conflicts"] = [c for c in r["conflicts"] if sees(c["keep"]["doc"]) and sees(c["drop"]["doc"])]
+        r["changed_total"] = len(r["changed"])
+        if not self.roles.can(who, "gap.manage"):
+            r["changed"] = [c for c in r["changed"] if c["asker"] == who]
+        r["changed"] = [c for c in r["changed"] if all(not c[s]["doc"] or sees(c[s]["doc"]) for s in ("before", "after"))]
+        return r
+
+    # ---------- pages that disagree ----------
+    def conflicts(self, who):
+        """Open and settled disagreements between pages this person can read."""
+        self.roles.require(who, "question.ask")
+        ws, mine = self.desk(), corpus.USERS.get(who, {"groups": []})["groups"]
+        ok = lambda c: all(c[s]["doc"] in ws.index.docs and engine.can_read(ws.index, mine, c[s]["doc"]) for s in ("keep", "drop"))  # noqa: E731
+        return {"open": [dict(c, may_settle=ws.may_rule(who, c)) for c in ws.index.conflicts() if ok(c)],
+                "settled": [r for r in ws.rulings.values() if ok(r)]}
+
+    def settle(self, who, conflict_id, keep):
+        self.roles.require(who, "question.ask")
+        if conflict_id not in {c["id"] for c in self.conflicts(who)["open"]}:
+            raise KeyError(conflict_id)
+        with self.tx() as ws:
+            r = ws.rule(who, conflict_id, keep)
+            self.audit.record(who, "conflict.settled", conflict_id, {"keep": keep}, role=self.roles.user(who)["role"])
+            if not r["both"]:
+                d = ws.index.docs[r["drop"]["doc"]]
+                if d["owner"] != who:
+                    self.jobs.enqueue("slack.dm", {"user": d["owner"], "text": f"Lantern: {mrkdwn(d['title'])} says {mrkdwn(r['drop']['value'])}, and that has been ruled wrong. Please correct the page."},
+                                      key=f"conflict:{conflict_id}:{int(self.s.clock())}")
+        return r
+
+    def reopen(self, who, conflict_id):
+        self.roles.require(who, "question.ask")
+        if conflict_id not in {r["id"] for r in self.conflicts(who)["settled"]}:
+            raise KeyError(conflict_id)
+        with self.tx() as ws:
+            ws.undo_ruling(who, conflict_id)
+            self.audit.record(who, "conflict.reopened", conflict_id, role=self.roles.user(who)["role"])
+
+    # ---------- who can read what, and why ----------
+    def knows(self, who, doc_id):
+        """May this person hear that the page exists?"""
+        ws = self.ws
+        d = ws.index.docs.get(doc_id)
+        return d is not None and (d["discoverable"] or d["owner"] == who or engine.can_read(ws.index, corpus.USERS.get(who, {"groups": []})["groups"], doc_id))
+
+    def _page_for(self, who, doc_id):
+        self.roles.require(who, "question.ask")
+        ws = self.desk()
+        if not self.knows(who, doc_id):
+            raise KeyError(doc_id)
+        return ws, ws.index.docs[doc_id]
+
+    def explain(self, who, doc_id, person=None, channel=None):
+        """Why someone can or can't read a page. Anyone may ask about themselves, owners and admins about others."""
+        ws, d = self._page_for(who, doc_id)
+        person = person or who
+        if person not in corpus.USERS or (channel is not None and channel not in corpus.CHANNELS):
+            raise KeyError(person)
+        if person != who and who != d["owner"] and not self.roles.can(who, "gap.manage"):
+            raise Forbidden("only the page owner or a knowledge admin can check for someone else")
+        if channel is not None and who not in corpus.CHANNELS[channel]["members"] and not self.roles.can(who, "gap.manage"):
+            raise Forbidden("you are not in that channel")
+        out = sharing.explain(ws.index, person, doc_id, ws.users, ws.channels, channel)
+        if d["source"] in corpus.SOURCES:
+            native = connectors.native_acl(d, self.source_acl) if d["id"] in {x["id"] for x in corpus.DOCS} else []
+            if who == d["owner"] or self.roles.can(who, "gap.manage"):  # the list can name people outside the company
+                out["at_source"] = [{"principal": p, "group": connectors.MAPPING[d["source"]].get(p)} for p in native]
+        held = ws.held.get(doc_id)
+        out["held"] = held if held and ws.may_share(who, doc_id) else None
+        return out
+
+    def trace(self, who, person, question, channel=None):
+        """What a question would find for someone, page by page. Admins only, and without pages the admin may not hear of."""
+        self.roles.require(who, "gap.manage")
+        if person not in corpus.USERS or (channel is not None and channel not in corpus.CHANNELS):
+            raise KeyError(person)
+        if channel is not None and person not in corpus.CHANNELS[channel]["members"]:
+            raise ValueError(f"{person} is not in #{channel}")
+        if not isinstance(question, str) or not question.strip() or len(question) > MAX_QUESTION:
+            raise ValueError("ask a question")
+        ws = self.desk()
+        r = sharing.trace(ws.index, question, person, channel, ws.settings, ws.users, ws.channels)
+        r["pages"] = [p for p in r["pages"] if self.knows(who, p["doc"])]
+        if r["doc"] and not self.knows(who, r["doc"]):
+            return {"decision": "unknown", "visibility": r["visibility"], "doc": None, "text": None, "pages": r["pages"]}
+        if r["doc"] and not engine.can_read(ws.index, corpus.USERS[who]["groups"], r["doc"]):
+            r["text"] = None  # the admin learns which page answers, not what it says
+        return r
+
+    def impact(self, who, doc_id, groups):
+        """Who and which past answers a sharing change would touch. Owners see counts; admins see the questions."""
+        ws, d = self._page_for(who, doc_id)
+        if who != d["owner"] and not self.roles.can(who, "gap.manage"):
+            raise Forbidden("only the page owner or a knowledge admin can check this")
+        if not isinstance(groups, list) or any(not isinstance(g, str) or g not in corpus.GROUPS for g in groups):
+            raise ValueError("readers must be groups from the directory")
+        r = sharing.impact(ws.index, doc_id, groups, ws.messages, ws.settings, ws.users, ws.channels)
+        r["answers_total"] = len(r["answers"])
+        if not self.roles.can(who, "gap.manage"):
+            r["answers"] = []
+        r["answers"] = [a for a in r["answers"] if all(not a[s]["doc"] or self.knows(who, a[s]["doc"]) for s in ("before", "after"))]
+        return r
+
+    def held(self, who):
+        """Sharing changes waiting for this person."""
+        self.roles.require(who, "question.ask")
+        ws = self.desk()
+        return [h for h in ws.held.values() if h["state"] == "waiting" and ws.may_share(who, h["doc"])]
+
+    def decide_sharing(self, who, doc_id, allow):
+        role = self.roles.user(who)["role"]
+        if not isinstance(allow, bool):
+            raise ValueError("allow is true or false")
+        if not self.knows(who, doc_id):
+            raise KeyError(doc_id)
+        with self.tx() as ws:
+            h = ws.decide_sharing(who, doc_id, allow)
+            if allow:
+                self.s.put("sharing", doc_id, {"doc": doc_id, "groups": h["groups"], "source": h["source"]}, status="current")
+            self.audit.record(who, "sharing.allowed" if allow else "sharing.refused", doc_id, {"groups": h["groups"], "added": h["added"]}, role=role)
+        return h
+
+    def close_review(self, who, review_id, note="", still_correct=False):
         self.roles.require(who, "question.ask")
         with self.tx() as ws:
-            r = ws.close_review(review_id, who, str(note)[:500])
-            self.audit.record(who, "review.done", review_id, {"doc": r["doc"]}, role=self.roles.user(who)["role"])
+            r = ws.close_review(review_id, who, str(note)[:500], bool(still_correct))
+            self.audit.record(who, "review.done", review_id, {"doc": r["doc"], "still_correct": bool(still_correct)}, role=self.roles.user(who)["role"])
         return r
 
     def sharing_change(self, source, doc_id, groups):
@@ -455,10 +680,19 @@ class Service:
         with self.tx() as ws:
             if doc_id not in ws.index.docs:
                 raise KeyError(doc_id)
-            old = list(ws.index.docs[doc_id]["groups"])
-            ws.permission_change(source, doc_id, groups)
-            self.s.put("sharing", doc_id, {"doc": doc_id, "groups": list(groups), "source": source}, status="current")
-            self.audit.record(f"sync:{source}", "sharing.changed", doc_id, {"old": old, "new": list(groups)})
+            d = ws.index.docs[doc_id]
+            old, waiting = list(d["groups"]), dict(ws.held.get(doc_id) or {})
+            h = ws.source_change(source, doc_id, groups)
+            if d["groups"] != old:
+                self.s.put("sharing", doc_id, {"doc": doc_id, "groups": list(d["groups"]), "source": source}, status="current")
+                self.audit.record(f"sync:{source}", "sharing.changed", doc_id, {"old": old, "new": list(d["groups"])})
+            if h and h["state"] == "waiting" and h != waiting:
+                self.audit.record(f"sync:{source}", "sharing.held", doc_id, {"added": h["added"], "why": h["why"]})
+                names = " and ".join(corpus.GROUPS[g] for g in h["added"])
+                self.jobs.enqueue("slack.dm", {"user": d["owner"], "text": f"Lantern: {mrkdwn(d['title'])} was shared with {names} at the source. Lantern waits for your OK."},
+                                  key=f"held:{doc_id}:{','.join(h['groups'])}:{int(self.s.clock())}")
+                # not the title: subscribers get the event whoever they are
+                self.emit("sharing.held", {"doc": doc_id, "added": h["added"], "why": h["why"]}, key=f"{doc_id}:{int(self.s.clock())}")
 
     # ---------- customers (website chat) ----------
     def chat_token(self, session_id):
@@ -609,6 +843,17 @@ class Service:
             def gap(self, gap_id):
                 return svc.ws.gap(gap_id)
 
+            def link_thread(self, gap_id, channel, ts):
+                with svc.tx() as ws:
+                    ws.link_thread(gap_id, channel, ts)
+
+            def thread_reply(self, channel, thread_ts, user, text, ts=None):
+                with svc.tx() as ws:
+                    g = ws.thread_reply(channel, thread_ts, user, text, ts)
+                    if g:
+                        svc.audit.record(user, "gap.replied", g["id"], {"via": "Slack"}, role=svc.roles.user(user)["role"])
+                    return g
+
             def ask(self, user, text, channel=None):
                 return svc.ask(user, text, channel, event=event, model=event is not None)  # /ask must answer within 3 s
 
@@ -689,6 +934,8 @@ class Service:
         out = {"sync": self.sync_all("system", since=since)}
         day = time.strftime("%Y-%m-%d", time.gmtime(now))
         out["health"] = self.jobs.enqueue("health.scan", {"day": day}, key=f"health:{day}")
+        hour = time.strftime("%Y-%m-%dT%H", time.gmtime(now))
+        out["overdue"] = self.jobs.enqueue("gaps.overdue", {"hour": hour}, key=f"overdue:{hour}")
         g = time.gmtime(now)
         if g.tm_wday == int(self.s.setting("digest_weekday")) and g.tm_hour >= int(self.s.setting("digest_hour")):
             out["digest"] = self.run_digest("system", now)
@@ -912,6 +1159,14 @@ def round2(svc, tick):
         svc.zendesk_event(ts, sign_zendesk(secret, ts, ev), ev)
         svc.zendesk_event(ts, sign_zendesk("guessed-secret", ts, ev), ev)
         svc.zendesk_event(ts, sign_zendesk(secret, ts, ev), ev)
+    # someone opens the salary file to the whole company in Drive; the next sync holds it for its owner
+    svc.source_acl["D-05"] = ["people@fernhill.example", "leadership@fernhill.example", "everyone@fernhill.example"]
+    svc.sync_all("ruth", since="2026-11-24T09:00")
+    # colleagues answer the dog question under it in Slack
+    dog = next(g for g in svc.ws.gaps if g["question"] in corpus.THREADS)
+    for m in corpus.THREADS[dog["question"]]:
+        with svc.tx() as ws:
+            ws.add_reply(dog["id"], m["by"], m["text"])
     # the worker's schedule: page health today, and the weekly digest (queued by an admin here)
     svc.schedule()
     svc.run_digest("ruth")

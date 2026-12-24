@@ -76,8 +76,9 @@ def redact(text):
     return text, found
 
 
-def index():
-    return engine.Index([dict(d) for d in HELP])
+def index(extra=()):
+    """The customers' index. extra: answers published from customers' own questions."""
+    return engine.Index([dict(d) for d in HELP] + [dict(d) for d in extra])
 
 
 def reply(ix, text, settings=None, reply_hours=4):

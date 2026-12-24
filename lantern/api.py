@@ -135,7 +135,7 @@ def make_app(svc=None):
     @app.post("/api/ask")
     def ask(body: dict = Body(...), who: str = Depends(identity)):
         m = guard(svc.ask, who, body.get("question", ""), body.get("channel"))
-        return {k: m.get(k) for k in ("id", "decision", "visibility", "text", "chunks", "owner", "gap")}
+        return {k: m.get(k) for k in ("id", "decision", "visibility", "text", "chunks", "owner", "gap", "confidence", "why", "conflict")}
 
     @app.post("/api/messages/{message_id}/feedback")
     def feedback(message_id: str, kind: str = Body(..., embed=True), who: str = Depends(identity)):
@@ -151,11 +151,60 @@ def make_app(svc=None):
              who: str = Depends(identity)):
         return guard(svc.find, who, "gaps", q=q, limit=limit, offset=max(0, offset), state=state, owner=owner, kind=kind)
 
+    @app.get("/api/gaps/{gap_id}/experts")
+    def experts(gap_id: str, who: str = Depends(identity)):
+        return guard(svc.experts, who, gap_id)
+
+    @app.get("/api/gaps/{gap_id}/draft")
+    def gap_draft(gap_id: str, who: str = Depends(identity)):
+        return guard(svc.draft, who, gap_id)
+
+    @app.post("/api/gaps/{gap_id}/thread")
+    def gap_thread(gap_id: str, body: dict = Body(...), who: str = Depends(identity)):
+        return guard(svc.thread_reply, who, gap_id, body.get("text", ""))
+
+    @app.post("/api/gaps/{gap_id}/check")
+    def gap_check(gap_id: str, body: dict = Body({}), who: str = Depends(identity)):
+        return guard(svc.check, who, gap_id, body.get("text"), body.get("groups"))
+
+    @app.get("/api/conflicts")
+    def conflicts(who: str = Depends(identity)):
+        return guard(svc.conflicts, who)
+
+    @app.post("/api/conflicts/{conflict_id}/settle")
+    def settle(conflict_id: str, keep: str = Body(..., embed=True), who: str = Depends(identity)):
+        return guard(svc.settle, who, conflict_id, keep)
+
+    @app.delete("/api/conflicts/{conflict_id}/settle")
+    def reopen(conflict_id: str, who: str = Depends(identity)):
+        guard(svc.reopen, who, conflict_id)
+        return {"reopened": conflict_id}
+
+    @app.get("/api/access/held")
+    def held(who: str = Depends(identity)):
+        return guard(svc.held, who)
+
+    @app.post("/api/access/trace")
+    def trace(body: dict = Body(...), who: str = Depends(identity)):
+        return guard(svc.trace, who, body.get("person"), body.get("question"), body.get("channel"))
+
+    @app.get("/api/access/{doc_id}")
+    def explain(doc_id: str, person: str = None, channel: str = None, who: str = Depends(identity)):
+        return guard(svc.explain, who, doc_id, person, channel)
+
+    @app.post("/api/access/{doc_id}/impact")
+    def impact(doc_id: str, groups: list = Body(..., embed=True), who: str = Depends(identity)):
+        return guard(svc.impact, who, doc_id, groups)
+
+    @app.post("/api/access/{doc_id}/decide")
+    def decide_sharing(doc_id: str, allow: bool = Body(..., embed=True), who: str = Depends(identity)):
+        return guard(svc.decide_sharing, who, doc_id, allow)
+
     @app.post("/api/gaps/{gap_id}/{action}")
     def gap(gap_id: str, action: str, body: dict = Body({}), who: str = Depends(identity), if_match: int = Header(None)):
-        if action not in ("assign", "answer", "publish", "dismiss", "reopen"):
+        if action not in ("assign", "answer", "publish", "retract", "dismiss", "reopen"):
             raise HTTPException(404, "No such action.")
-        kw = {k: body[k] for k in ("to", "text", "groups", "reason") if k in body}
+        kw = {k: body[k] for k in ("to", "text", "groups", "reason", "override") if k in body}
         return guard(svc.move_gap, who, gap_id, action, expect_version=if_match, **kw)
 
     @app.get("/api/reviews")
@@ -163,8 +212,8 @@ def make_app(svc=None):
         return guard(svc.find, who, "reviews", limit=limit, offset=max(0, offset), state=state, owner=owner)
 
     @app.post("/api/reviews/{review_id}/done")
-    def review_done(review_id: str, note: str = Body("", embed=True), who: str = Depends(identity)):
-        return guard(svc.close_review, who, review_id, note)
+    def review_done(review_id: str, note: str = Body("", embed=True), still_correct: bool = Body(False, embed=True), who: str = Depends(identity)):
+        return guard(svc.close_review, who, review_id, note, still_correct)
 
     @app.get("/api/insights/pages")
     def pages(who: str = Depends(identity)):

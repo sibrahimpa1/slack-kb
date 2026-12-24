@@ -4,9 +4,10 @@ or the admin console does goes through here, so the rules live in one place.
 """
 import copy
 
-from . import answer, corpus, engine, insights, support
+from . import answer, corpus, engine, insights, publishing, routing, sharing, support
 
 MAX_ANSWER = 5000
+REVIEW_AGAIN = publishing.REVIEW_AGAIN
 
 
 class Denied(Exception):
@@ -14,10 +15,10 @@ class Denied(Exception):
 
 
 GAP_FLOW = {
-    "open": {"assign", "dismiss"},
+    "open": {"answer", "assign", "dismiss"},
     "assigned": {"answer", "assign", "dismiss"},
     "answered": {"publish", "assign"},
-    "published": set(),
+    "published": {"retract"},
     "dismissed": {"reopen"},
 }
 
@@ -32,6 +33,10 @@ class Workspace:
         self.gaps = []
         self.reviews = []
         self.audit = []
+        self.rulings = {}  # conflict id -> who decided what (evidence.py)
+        self.held = {}     # page -> a sharing change waiting for a person (sharing.py)
+        self.dates = {}    # page -> review date set by its owner
+        self.help = support.index()
         self.touched = set()  # (collection, id) changed since the service last stored them
         self.clock = 0
         for d in self.index.docs.values():
@@ -62,7 +67,8 @@ class Workspace:
         self.touched.add(("reviews", r["id"]))
         return r
 
-    def close_review(self, review_id, actor, note=""):
+    def close_review(self, review_id, actor, note="", still_correct=False):
+        """still_correct: the owner has read the page and stands by it, so its review date moves."""
         r = next((x for x in self.reviews if x.get("id") == review_id), None)
         if r is None:
             raise KeyError(review_id)
@@ -71,6 +77,11 @@ class Workspace:
         if actor != r["owner"] and not self.is_admin(actor):
             raise Denied("only the page owner or a knowledge admin can close a review")
         r.update(state="done", closed_by=actor, note=note)
+        if still_correct:
+            self.index.docs[r["doc"]]["review_by"] = REVIEW_AGAIN
+            self.dates[r["doc"]] = {"doc": r["doc"], "review_by": REVIEW_AGAIN, "by": actor}
+            self.touched.add(("dates", r["doc"]))
+            self.index.build()
         self.touched.add(("reviews", r["id"]))
         self.log(actor, "review done", {"review": review_id, "doc": r["doc"]})
         return r
@@ -110,6 +121,7 @@ class Workspace:
         self.messages.append(msg)
         self.touched.add(("messages", msg["id"]))
         if r["decision"] == "unknown":
+            msg["owner"] = r["owner"] = routing.pick(self.index, question, self.gaps, self.users, asker) or r["owner"]
             g, merged = self.add_gap(question, asker, channel, r["owner"], "no answer")
             msg["gap"], msg["gap_merged"] = g["id"], merged
         withheld = sum(1 for d in self.index.docs if not engine.can_read(self.index, self.users[asker]["groups"], d))
@@ -154,13 +166,14 @@ class Workspace:
         owner_or_admin = actor == g["owner"] or self.is_admin(actor)
         if action in ("assign", "dismiss", "reopen") and not self.is_admin(actor):
             raise Denied("only a knowledge admin can do that")
-        if action in ("answer", "publish") and not owner_or_admin:
+        if action in ("answer", "publish", "retract") and not owner_or_admin:
             raise Denied("only the owner or a knowledge admin can do that")
         if action == "assign":
             if kw.get("to") not in {*self.users, support.SUPPORT_LEAD}:
                 raise ValueError("assign it to someone in the directory")
             g["owner"] = kw["to"]
             g["state"] = "assigned"
+            g["tried"] = []
         elif action == "answer":
             text, groups = kw.get("text"), kw.get("groups") or ["all_staff"]
             if not isinstance(text, str) or not text.strip():
@@ -171,16 +184,28 @@ class Workspace:
                 raise ValueError(f"readers must be groups from the directory: {', '.join(corpus.GROUPS)}")
             g["answer"] = text.strip()
             g["groups"] = groups
+            g["answered_by"] = actor
             g["state"] = "answered"
         elif action == "publish":
-            doc_id = f"FAQ-{gap_id[2:]}"
-            self.index.add({
-                "id": doc_id, "title": f"FAQ: {g['question']}", "source": "lantern", "path": "Lantern / Answered questions",
-                "owner": g["owner"], "groups": g["groups"], "discoverable": True, "updated": corpus.NOW,
-                "review_by": "2027-05-24", "sections": [("Answer", g["answer"])],
-            })
-            g["doc"] = doc_id
+            found, why = self.publish_check(g), str(kw.get("override") or "").strip()[:500]
+            if "leak" in found["blockers"]:
+                raise Denied("the answer repeats a page its readers can't open; change the text or the readers")
+            if found["blockers"] and not (why and self.is_admin(actor)):
+                raise Denied(f"the check found a problem ({', '.join(found['blockers'])}); only a knowledge admin can publish anyway, with a reason")
+            if found["blockers"]:
+                g["override"] = {"by": actor, "reason": why, "found": found["blockers"]}
+            public = g["kind"] == "help center gap"
+            doc = publishing.page(g, g["answer"], ["public"] if public else g["groups"])
+            (self.help if public else self.index).add(doc)
+            g["doc"] = doc["id"]
             g["state"] = "published"
+        elif action == "retract":
+            ix = self.help if g["kind"] == "help center gap" else self.index
+            ix.docs.pop(g["doc"], None)
+            self.apply_rulings()
+            ix.build()
+            g.pop("doc")
+            g["state"] = "answered"
         elif action == "dismiss":
             g["reason"] = str(kw.get("reason") or "")[:500]
             g["state"] = "dismissed"
@@ -190,6 +215,95 @@ class Workspace:
         self.touched.add(("gaps", gap_id))
         self.log(actor, f"gap {action}", {"gap": gap_id, "state": g["state"]})
         return g
+
+    def publish_check(self, g, text=None, groups=None):
+        text, groups = text if text is not None else g.get("answer") or "", groups or g.get("groups") or ["all_staff"]
+        return publishing.check(self.index, g, text, groups, self.messages, self.settings, self.users, self.channels, self.help)
+
+    def link_thread(self, gap_id, channel, ts):
+        """The Slack thread where this question was asked; replies in it are kept with the gap."""
+        g = self.gap(gap_id)
+        g.setdefault("threads", []).append([channel, ts])
+        self.touched.add(("gaps", gap_id))
+
+    def thread_reply(self, channel, thread_ts, user, text, ts=None):
+        """A person wrote in a thread. Kept if the thread belongs to an unanswered question, once per message."""
+        g = next((g for g in self.gaps if [channel, thread_ts] in [list(t) for t in g.get("threads", [])]
+                  and g["state"] in insights.OPEN_GAP), None)
+        if g is None or any(ts and m.get("ts") == ts for m in g.get("thread", [])):
+            return None
+        return self.add_reply(g["id"], user, text, ts)
+
+    def add_reply(self, gap_id, user, text, ts=None):
+        g = self.gap(gap_id)
+        if not isinstance(text, str) or not text.strip() or len(text) > MAX_ANSWER:
+            raise ValueError(f"write a reply of up to {MAX_ANSWER} characters")
+        g.setdefault("thread", []).append({"by": user, "text": text.strip(), **({"ts": ts} if ts else {})})
+        self.touched.add(("gaps", gap_id))
+        return g
+
+    def escalate(self, gap_id):
+        """Nobody picked it up in time: the next person who may know gets it. None when everyone has had it."""
+        g = self.gap(gap_id)
+        tried = [*g.get("tried", []), g["owner"]]
+        to = routing.pick(self.index, g["question"], self.gaps, self.users, g["asker"], tried)
+        if to:
+            g["tried"], g["owner"] = tried, to
+            g["history"].append(("moved on", to))
+            self.touched.add(("gaps", gap_id))
+            self.log("system", "gap escalated", {"gap": gap_id, "to": to})
+        return to
+
+    # pages that disagree ------------------------------------------------
+    def may_rule(self, user, c):
+        reads = all(engine.can_read(self.index, self.users.get(user, {"groups": []})["groups"], c[s]["doc"]) for s in ("keep", "drop"))
+        return reads and (user == c["decider"] or self.is_admin(user))
+
+    def rule(self, actor, conflict_id, keep):
+        """keep: the page that is right, or "both" when they describe different things."""
+        c = next((c for c in self.index.conflicts() if c["id"] == conflict_id), None)
+        if c is None:
+            raise KeyError(conflict_id)
+        if not self.may_rule(actor, c):
+            raise Denied("only the person who answers for the topic, or a knowledge admin who can read both pages, can settle this")
+        if keep not in (c["keep"]["doc"], c["drop"]["doc"], "both"):
+            raise ValueError("keep one of the two pages, or both")
+        win, lose = (c["keep"], c["drop"]) if keep in (c["keep"]["doc"], "both") else (c["drop"], c["keep"])
+        self.rulings[conflict_id] = {"id": conflict_id, "by": actor, "both": keep == "both", "keep": win, "drop": lose}
+        self.touched.add(("rulings", conflict_id))
+        if keep != "both":
+            self.add_review(lose["doc"], self.index.docs[lose["doc"]]["owner"], f"says {lose['value']}, {self.index.docs[win['doc']]['title']} says {win['value']}")
+        self.apply_rulings()
+        self.index.build()
+        self.log(actor, "conflict settled", {"conflict": conflict_id, "keep": keep})
+        return self.rulings[conflict_id]
+
+    def undo_ruling(self, actor, conflict_id):
+        r = self.rulings.get(conflict_id)
+        if r is None:
+            raise KeyError(conflict_id)
+        if actor != r["by"] and not self.is_admin(actor):
+            raise Denied("only the person who settled it or a knowledge admin can undo it")
+        del self.rulings[conflict_id]
+        self.touched.add(("rulings", conflict_id))
+        self.apply_rulings()
+        self.index.build()
+        self.log(actor, "conflict reopened", {"conflict": conflict_id})
+
+    def apply_rulings(self):
+        """A ruling holds while both sentences are still on their pages; an edit brings the question back."""
+        def there(s):
+            d = self.index.docs.get(s["doc"])
+            return d is not None and any(s["sentence"] in text for _, text in d["sections"])
+
+        over, both = {}, set()
+        for r in self.rulings.values():
+            if there(r["keep"]) and there(r["drop"]):
+                if r["both"]:
+                    both.add(r["id"])
+                else:
+                    over.setdefault(r["drop"]["doc"], []).append(r["drop"]["sentence"])
+        self.index.overruled, self.index.both_right = over, both
 
     # settings and permissions -----------------------------------------
     def set_setting(self, actor, key, value):
@@ -210,8 +324,46 @@ class Workspace:
         self.settings[key] = value
         self.log(actor, "setting", {"key": key, "old": old, "new": value})
 
+    def source_change(self, source, doc_id, groups):
+        """A connector reports new sharing on a page. What takes access away applies before the next question; what
+        opens it further than sharing.assess() allows waits for a person. Returns the held change, or None."""
+        doc, held = self.index.docs[doc_id], self.held.get(doc_id)
+        now, added, why = sharing.assess(doc, groups)
+        if held and held["state"] == "refused" and added == held["added"]:
+            if now != doc["groups"]:
+                self.permission_change(source, doc_id, now)
+            return None  # the source still says so, and the answer is still no
+        if now != doc["groups"]:
+            self.permission_change(source, doc_id, now)
+        if added:
+            self.held[doc_id] = {"doc": doc_id, "groups": list(groups), "added": added, "why": why, "source": source, "state": "waiting"}
+        elif held:
+            del self.held[doc_id]  # put right at the source
+        if added or held:
+            self.touched.add(("held", doc_id))
+        return self.held.get(doc_id)
+
+    def may_share(self, user, doc_id):
+        d = self.index.docs[doc_id]
+        return user == d["owner"] or (self.is_admin(user) and engine.can_read(self.index, self.users[user]["groups"], doc_id))
+
+    def decide_sharing(self, actor, doc_id, allow):
+        h = self.held.get(doc_id)
+        if h is None or h["state"] != "waiting":
+            raise KeyError(doc_id)
+        if not self.may_share(actor, doc_id):
+            raise Denied("only the page owner, or a knowledge admin who can read the page, can decide this")
+        if allow:
+            self.permission_change(h["source"], doc_id, h["groups"])
+            del self.held[doc_id]
+        else:
+            h.update(state="refused", by=actor)
+        self.touched.add(("held", doc_id))
+        self.log(actor, "sharing allowed" if allow else "sharing refused", {"doc": doc_id, "groups": h["groups"]})
+        return h
+
     def permission_change(self, source, doc_id, groups):
-        """A connector reports new sharing on a document. Applied before the next question."""
+        """Set who can read a page. Applied before the next question."""
         doc = self.index.docs[doc_id]
         old = doc["groups"]
         doc["groups"] = list(groups)

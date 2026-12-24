@@ -3,10 +3,11 @@ engine's own data and results, with the browser port of the engine inlined."""
 import json
 from pathlib import Path
 
-from . import connectors, corpus, engine, evals, insights, support
+from . import connectors, corpus, engine, evals, evidence, insights, publishing, routing, sharing, support
 from .cases import CASES
-from .workspace import Workspace
+from .workspace import REVIEW_AGAIN, Workspace
 
+HELD_EXAMPLE = ["people_ops", "leadership", "all_staff"]  # someone shared the salary file with the whole company in Drive
 WEB = Path(__file__).resolve().parent.parent / "web"
 
 
@@ -37,6 +38,19 @@ def rules():
             "settings": support.SETTINGS}
 
 
+def engine_cfg():
+    """Everything web/engine.js and web/desk.js need to decide what the Python code decides."""
+    return {"stop": sorted(engine.STOP), "synonyms": engine.SYNONYMS, "defaults": engine.DEFAULTS, "now": corpus.NOW,
+            "insights": {"merge_at": insights.MERGE_AT, "min_shared": insights.MIN_SHARED, "weak": sorted(insights.WEAK), "health": insights.HEALTH},
+            "evidence": {"words": sorted(evidence.WORDS, key=evidence.WORDS.get), "minutes": evidence.MINUTES, "scopes": sorted(evidence.SCOPES),
+                         "generic": sorted(evidence.GENERIC | evidence.UNITS), "min_shared": evidence.MIN_SHARED, "min_overlap": evidence.MIN_OVERLAP,
+                         "same": evidence.SAME, "topics": corpus.TOPICS, "topic_order": list(corpus.TOPICS)},
+            "sharing": {"confidential": sorted(sharing.CONFIDENTIAL), "wide": sorted(sharing.WIDE)},
+            "routing": {"capacity": routing.CAPACITY, "near": routing.NEAR, "admins": routing.ADMINS_FIRST, "away": corpus.AWAY},
+            "draft": {k: getattr(publishing, k.upper()).pattern for k in ("chatter", "unsure", "correction", "filler", "mention")},
+            "review_again": REVIEW_AGAIN}
+
+
 def payload():
     ws = Workspace()
     msgs = []
@@ -64,6 +78,11 @@ def payload():
     carry = next(m for m in msgs if m.get("case") == "Q-03")
     for who, kind in (("jonas", "not_helpful"), ("ana", "outdated"), ("leo", "not_helpful")):
         ws.feedback(carry["id"], who, kind)
+    for g in ws.gaps:
+        for m in corpus.THREADS.get(g["question"], ()):
+            ws.add_reply(g["id"], m["by"], m["text"])
+        g["due"] = "2026-11-25" if g["state"] in ("open", "assigned") else None
+    ws.source_change("drive", "D-05", HELD_EXAMPLE)
     ev = evals.run()
     return {
         "now": corpus.NOW, "company": corpus.COMPANY, "groups": corpus.GROUPS,
@@ -71,12 +90,11 @@ def payload():
         "svc": ops_payload(), "support_rules": rules(),
         "admins": corpus.ADMINS, "channels": corpus.CHANNELS, "sources": corpus.SOURCES,
         "docs": list(ws.index.docs.values()), "cases": CASES, "messages": msgs, "gaps": ws.gaps, "reviews": ws.reviews,
+        "held": list(ws.held.values()), "threads": corpus.THREADS, "acl": {d["id"]: connectors.native_acl(d) for d in corpus.DOCS},
+        "mapping": connectors.MAPPING,
         "audit": ws.audit, "sync": connectors.sync_all(),
         "evals": {k: v for k, v in ev.items()},
-        "engine": {"stop": sorted(engine.STOP), "synonyms": engine.SYNONYMS,
-                   "defaults": engine.DEFAULTS, "now": corpus.NOW,
-                   "insights": {"merge_at": insights.MERGE_AT, "min_shared": insights.MIN_SHARED, "weak": sorted(insights.WEAK),
-                                "health": insights.HEALTH}},
+        "engine": engine_cfg(),
     }
 
 

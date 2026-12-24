@@ -190,16 +190,73 @@ DOCS = [
             ("Payslips", "Payslips appear in the HR portal two working days before pay day."),
         ],
     },
+    # Pages that contradict the ones above, the way real drives do.
+    {
+        "id": "D-19", "title": "Berlin site guide", "source": "notion", "path": "Company handbook / Sites",
+        "owner": "jonas", "groups": ["all_staff"], "discoverable": True, "updated": "2026-09-30", "review_by": "2027-03-30",
+        "sections": [
+            ("Visiting", "Colleagues coming to Berlin book through the travel desk. Meals on business travel are covered at EUR 50 per day. The canteen is free on Tuesdays."),
+            ("Reception", "Reception is staffed from 08:00 to 18:00. Use the badge app at the side entrance after that."),
+        ],
+    },
+    {
+        "id": "D-20", "title": "Company card guide", "source": "drive", "path": "Finance / Cards",
+        "owner": "ana", "groups": ["all_staff"], "discoverable": True, "updated": "2026-09-12", "review_by": "2027-09-12",
+        "sections": [
+            ("Card receipts", "Upload the receipt for each card expense within 14 days of the cost. A card with missing receipts is paused."),
+            ("Limits", "Standard cards have a limit of EUR 1,000 per month."),
+        ],
+    },
+    {
+        "id": "D-21", "title": "Engineering onboarding", "source": "confluence", "path": "ENG / People",
+        "owner": "maya", "groups": ["eng", "contractors"], "discoverable": True, "updated": "2025-03-11", "review_by": "2026-03-11",
+        "sections": [
+            ("First week", "Set up your laptop with the bootstrap script and pair with your buddy. Every change to main needs one approving review from your buddy."),
+        ],
+    },
 ]
+
+# Who answers for a topic. When two pages disagree, the page this person owns wins.
+TOPICS = {
+    "travel": {"name": "Travel and expenses", "owner": "ana", "words": "travel hotel hotels meals flight flights expense expenses receipt receipts card cards per diem"},
+    "people": {"name": "Leave and benefits", "owner": "ruth", "words": "leave parental annual sick benefits insurance wellbeing learning office dog dogs wifi car salary contractor contractors"},
+    "engineering": {"name": "Engineering and security", "owner": "maya", "words": "deploy change main review production incident sev1 oncall laptop laptops security customer data access api"},
+    "sales": {"name": "Sales and pay", "owner": "ana", "words": "discount deal deals price pricing revenue payroll payslips invoice invoicing"},
+}
+
+# Out of office, until this date. Questions go to the next person who knows.
+AWAY = {"maya": "2026-11-26"}
+
+# The Slack thread under a question, once people have answered it there. Fictional, like everything else here.
+THREADS = {
+    "Can I bring my dog to the office?": [
+        {"by": "ruth", "text": "Good question, let me check the lease."},
+        {"by": "leo", "text": "I think Thursdays too, but not sure."},
+        {"by": "ruth", "text": "Dogs are welcome in the office on Fridays. They need to be house-trained and stay out of the kitchen."},
+        {"by": "maya", "text": "Is there a limit?"},
+        {"by": "ruth", "text": "Yes, up to 4 dogs a day. Book a spot with reception on 555 010 2030."},
+        {"by": "ruth", "text": "Correction: up to 3 dogs a day, the lease says so."},
+        {"by": "jonas", "text": "Thanks Ruth!"},
+    ],
+    "Do you offer an on-premise installation?": [
+        {"by": "sam", "text": "Asking Maya, one moment."},
+        {"by": "maya", "text": "Dispatch is a hosted service only. There is no on-premise installation. Data stays in the EU region."},
+    ],
+}
 
 DOC_BY_ID = {d["id"]: d for d in DOCS}
 
 
-def chunks(docs=None):
-    """Each section is one chunk; the title is part of what gets searched."""
+def chunks(docs=None, overruled=None):
+    """Each section is one chunk; the title is part of what gets searched. overruled {doc: [sentence]}: sentences a
+    person has ruled wrong, left out so no answer can use them."""
     out = []
     for d in (DOCS if docs is None else docs):
         for i, (heading, text) in enumerate(d["sections"], start=1):
+            for s in (overruled or {}).get(d["id"], ()):
+                text = " ".join(text.replace(s, "").split())
+            if not text:
+                continue
             out.append({
                 "id": f"{d['id']}#{i}", "doc": d["id"], "heading": heading, "text": text,
                 "search": f"{d['title']} {heading} {text}",
