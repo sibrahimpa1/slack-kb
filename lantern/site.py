@@ -109,11 +109,12 @@ def build(out="site/index.html"):
     """One file. The content security policy lists the hash of each script and of the stylesheet, so markup that slips
     into the page can't run anything, and the page can't send data anywhere."""
     html = (WEB / "index.html").read_text()
-    data = json.dumps(payload(), separators=(",", ":")).replace("<", "\\u003c")
-    css = (WEB / "style.css").read_text()
+    data = json.dumps({**payload(), "icons": json.loads((WEB / "icons.json").read_text())}, separators=(",", ":")).replace("<", "\\u003c")
+    font = base64.b64encode((WEB / "fonts" / "figtree.woff2").read_bytes()).decode()
+    css = (WEB / "style.css").read_text().replace("/*FONT*/", "data:font/woff2;base64," + font)
     scripts = {"DATA": "window.LANTERN = " + data + ";", **{n.upper(): (WEB / f"{n}.js").read_text() for n in ("engine", "support", "desk", "app")}}
     policy = (f"default-src 'none'; script-src {' '.join(csp_hash(s) for s in scripts.values())}; style-src {csp_hash(css)}; "
-              "img-src data:; base-uri 'none'; form-action 'none'")
+              "font-src data:; img-src data:; base-uri 'none'; form-action 'none'")
     html = html.replace("/*CSP*/", policy).replace("/*CSS*/", css)
     for name, text in scripts.items():
         html = html.replace(f"/*{name}*/", text)

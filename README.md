@@ -4,7 +4,9 @@ A company knowledge assistant. Staff ask in Slack and get an answer from the Con
 
 **Live demo: https://sibrahimpa1.github.io/slack-kb/** (synthetic data, runs in the browser)
 
-![A question answered in a Slack channel, with its thread](docs/screenshots/chat.png)
+![Home: questions by half hour, what needs you, the question most people wait for](docs/screenshots/home.png)
+
+![A Slack channel beside the page the answer came from](docs/screenshots/chat.png)
 
 ## What it does
 
