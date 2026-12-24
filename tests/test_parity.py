@@ -145,12 +145,13 @@ def test_browser_routing_drafts_and_publish_checks_match_python():
     past = [{"asker": c["who"], "channel": c["where"], "question": c["q"]} for c in CASES]
     gaps = [{"id": "G-01", "question": "Can I bring my dog to the office?", "asker": "jonas", "channel": "ask-people-ops", "owner": "ruth", "state": "open", "kind": "no answer"},
             {"id": "G-02", "question": "Are rental cars covered on business travel?", "asker": "maya", "channel": None, "owner": "jonas", "answered_by": "jonas", "state": "published", "kind": "no answer"},
-            {"id": "G-03", "question": "Do you offer an on-premise installation?", "asker": "visitor:W-1", "channel": "website chat", "owner": "sam", "state": "open", "kind": "help center gap"}]
+            {"id": "G-03", "question": "Do you offer an on-premise installation?", "asker": "visitor:W-1", "channel": "website chat", "owner": "sam", "state": "open", "kind": "help center gap"},
+            {"id": "G-04", "question": "Can I carry over unused vacation days?", "asker": "maya", "channel": None, "owner": "ruth", "state": "open", "kind": "answer not helpful"}]
     qs = [c["q"] for c in CASES] + ["Can I rent a car for business travel?", "Where do I park?"]
     tries = [["G-01", "Dogs are welcome in the office on Fridays.", ["all_staff"]], ["G-01", "Ask the front desk.", ["all_staff"]],
              ["G-01", "Dogs are fine. Engineer L3 is EUR 64,000 to EUR 78,000.", ["all_staff"]], ["G-01", "Dogs in the office are fine.", ["people_ops"]],
              ["G-01", "The daily allowance for meals on business travel is EUR 70 per day, dog or not.", ["all_staff"]],
-             ["G-03", "There is no on-premise installation of Dispatch.", ["public"]], ["G-03", "Production deploys run Monday to Thursday until 16:00.", ["public"]]]
+             ["G-04", "Up to 5 unused vacation days carry over until 31 March.", ["all_staff"]], ["G-03", "There is no on-premise installation of Dispatch.", ["public"]], ["G-03", "Production deploys run Monday to Thursday until 16:00.", ["public"]]]
     threads = list(corpus.THREADS.values())
     js = node(SETUP + """const help = new E.Index(input.D.svc.help), byId = Object.fromEntries(input.gaps.map(g => [g.id, g]));
       process.stdout.write(JSON.stringify([

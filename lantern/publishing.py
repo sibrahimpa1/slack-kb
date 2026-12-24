@@ -114,8 +114,10 @@ def check(index, gap, text, groups, messages, settings, users, channels, help_in
             r = engine.decide(trial, a["question"], lambda d: d == new or engine.can_read(trial, mine, d), settings)
             answers.append({"asker": a["asker"], "question": a["question"], "found": r["doc"] == new and r["decision"] == "answer",
                             "readable": engine.can_read(trial, mine, new)})
+        # an answer people called unhelpful is meant to be replaced; anyone else's is not
+        meant = {a["question"] for a in asks} if gap["kind"] == "answer not helpful" else set()
         changed = [c for c in sharing.replay(base, trial, messages, settings, users, channels)
-                   if c["before"]["decision"] == "answer" and c["before"]["doc"] != c["after"]["doc"]]
+                   if c["before"]["decision"] == "answer" and c["before"]["doc"] != c["after"]["doc"] and c["question"] not in meant]
         disputes = [c for c in trial.conflicts() if new in (c["keep"]["doc"], c["drop"]["doc"])]
     found = leaks(index, text, groups, users)
     blockers = (["leak"] if found else []) + (["not found"] if not any(a["found"] for a in answers) else []) + (["takes over"] if changed else []) + \

@@ -1,5 +1,7 @@
 """Builds the self-contained live demo (site/index.html) from the Python
 engine's own data and results, with the browser port of the engine inlined."""
+import base64
+import hashlib
 import json
 from pathlib import Path
 
@@ -78,10 +80,11 @@ def payload():
     carry = next(m for m in msgs if m.get("case") == "Q-03")
     for who, kind in (("jonas", "not_helpful"), ("ana", "outdated"), ("leo", "not_helpful")):
         ws.feedback(carry["id"], who, kind)
+    ws.add_gap("Do you offer an on-premise installation?", "visitor:W-107", "website chat", support.SUPPORT_LEAD, "help center gap")
     for g in ws.gaps:
         for m in corpus.THREADS.get(g["question"], ()):
             ws.add_reply(g["id"], m["by"], m["text"])
-        g["due"] = "2026-11-25" if g["state"] in ("open", "assigned") else None
+        g["due"] = "2026-11-25" if g["state"] in ("open", "assigned") and g["kind"] != "help center gap" else None
     ws.source_change("drive", "D-05", HELD_EXAMPLE)
     ev = evals.run()
     return {
@@ -98,14 +101,22 @@ def payload():
     }
 
 
+def csp_hash(text):
+    return "'sha256-" + base64.b64encode(hashlib.sha256(text.encode()).digest()).decode() + "'"
+
+
 def build(out="site/index.html"):
+    """One file. The content security policy lists the hash of each script and of the stylesheet, so markup that slips
+    into the page can't run anything, and the page can't send data anywhere."""
     html = (WEB / "index.html").read_text()
-    data = json.dumps(payload(), separators=(",", ":")).replace("</", "<\\/")
-    html = (html.replace("/*CSS*/", (WEB / "style.css").read_text())
-                .replace("/*DATA*/", "window.LANTERN = " + data + ";")
-                .replace("/*ENGINE*/", (WEB / "engine.js").read_text())
-                .replace("/*SUPPORT*/", (WEB / "support.js").read_text())
-                .replace("/*APP*/", (WEB / "app.js").read_text()))
+    data = json.dumps(payload(), separators=(",", ":")).replace("<", "\\u003c")
+    css = (WEB / "style.css").read_text()
+    scripts = {"DATA": "window.LANTERN = " + data + ";", **{n.upper(): (WEB / f"{n}.js").read_text() for n in ("engine", "support", "desk", "app")}}
+    policy = (f"default-src 'none'; script-src {' '.join(csp_hash(s) for s in scripts.values())}; style-src {csp_hash(css)}; "
+              "img-src data:; base-uri 'none'; form-action 'none'")
+    html = html.replace("/*CSP*/", policy).replace("/*CSS*/", css)
+    for name, text in scripts.items():
+        html = html.replace(f"/*{name}*/", text)
     Path(out).parent.mkdir(parents=True, exist_ok=True)
     Path(out).write_text(html)
     return out

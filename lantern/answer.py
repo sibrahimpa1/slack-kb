@@ -5,8 +5,8 @@ allowed to see and that retrieval actually returned, no archived version is
 cited, and every number in the text appears in the cited passages. Otherwise
 the reader gets the plain extract from the document, and the rejection is logged.
 
-Offline (the default) the drafts come from recorded.json, so the demo and CI
-need no API key. LANTERN_LIVE=1 with ANTHROPIC_API_KEY calls Claude instead.
+Offline (the default) the drafts are sample text written by hand (sample_drafts.json),
+some of them wrong on purpose. The demo and CI need no API key. LANTERN_LIVE=1 with ANTHROPIC_API_KEY calls Claude instead.
 """
 import json
 import logging
@@ -14,7 +14,7 @@ import os
 import re
 from pathlib import Path
 
-RECORDED = json.loads((Path(__file__).parent / "recorded.json").read_text())
+SAMPLES = json.loads((Path(__file__).parent / "sample_drafts.json").read_text())
 
 MODEL = "claude-opus-5-5"
 TIMEOUT = 20  # seconds; a slow or failing model costs the phrasing, never the answer
@@ -107,7 +107,7 @@ def live():
 
 def draft_for(case_id, question, passages):
     if not live():
-        return RECORDED.get(case_id)
+        return SAMPLES.get(case_id)
     try:
         return live_draft(question, passages)
     except Exception as e:  # noqa: BLE001 - whatever went wrong, the reader still gets the passage as written
@@ -136,7 +136,7 @@ def compose(index, result, question, case_id=None, draft=None):
         return {**result, "draft": None}
     allowed = result["retrieved"]
     if draft is None and case_id and not live():
-        draft = RECORDED.get(case_id)
+        draft = SAMPLES.get(case_id)
     if draft is None:
         return {**result, "draft": None}
     reason = validate(draft, allowed, index, question) or off_page(draft, result)

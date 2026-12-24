@@ -162,7 +162,8 @@
           var mine = users[a.asker].groups, r = E.decide(trial, a.question, function (x) { return x === id || E.canRead(trial, mine, x); }, st);
           return { asker: a.asker, question: a.question, found: r.doc === id && r.decision === "answer", readable: E.canRead(trial, mine, id) };
         });
-        changed = replay(base, trial, messages, st, users, channels).filter(function (c) { return c.before.decision === "answer" && c.before.doc !== c.after.doc; });
+        var meant = g.kind === "answer not helpful" ? asks.map(function (a) { return a.question; }) : [];
+        changed = replay(base, trial, messages, st, users, channels).filter(function (c) { return c.before.decision === "answer" && c.before.doc !== c.after.doc && !has(meant, c.question); });
         disputes = trial.conflicts().filter(function (c) { return c.keep.doc === id || c.drop.doc === id; });
       }
       var found = leaks(ix, text, groups, users), blockers = [], warnings = [];

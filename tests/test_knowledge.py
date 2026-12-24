@@ -288,6 +288,18 @@ def test_a_page_that_takes_over_someone_elses_answer_is_stopped():
     assert "takes over" in r["blockers"] and r["changed"][0]["before"]["doc"] == "D-18"
 
 
+def test_an_unhelpful_answer_may_be_replaced():
+    svc, _ = service()
+    q = "Can I carry over unused vacation days?"
+    m = svc.ask("maya", q)
+    svc.feedback("maya", m["id"], "not_helpful")
+    gid = svc.desk().gaps[0]["id"]
+    svc.move_gap("ruth", gid, "answer", text="Up to 5 unused vacation days carry over to the next year until 31 March.")
+    assert svc.check("ruth", gid)["blockers"] == []
+    svc.move_gap("ruth", gid, "publish")
+    assert svc.ask("jonas", q)["doc"] == f"FAQ-{gid[2:]}"
+
+
 def test_a_customers_question_is_published_to_the_help_center_only():
     svc, _ = service()
     q = "Do you offer an on-premise installation?"

@@ -169,7 +169,7 @@ class Service:
         self.adapters = {
             "confluence": Mock("Confluence (HR, ENG, SALES)"), "drive": Mock("Google Drive (Finance, People, Leadership)"),
             "notion": Mock("Notion (Company handbook)"), "zendesk_guide": Mock("Zendesk Guide (help center)"),
-            "zendesk": Tickets("Zendesk Support (tickets)"), "slack": Slack("Slack (bot and DMs)"), "claude": Mock("Claude drafts (replayed)"),
+            "zendesk": Tickets("Zendesk Support (tickets)"), "slack": Slack("Slack (bot and DMs)"), "claude": Mock("Model drafts (sample text)"),
             "webhooks": pick("Outgoing webhooks (your endpoints)", (), Outbound("Outgoing webhooks (your endpoints)"), LiveWebhooks),
         }
         self._stale = False
