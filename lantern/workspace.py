@@ -4,7 +4,7 @@ or the admin console does goes through here, so the rules live in one place.
 """
 import copy
 
-from . import answer, corpus, engine, insights, publishing, routing, sharing, support
+from . import answer, corpus, corrections, engine, insights, publishing, routing, sharing, support
 
 MAX_ANSWER = 5000
 REVIEW_AGAIN = publishing.REVIEW_AGAIN
@@ -115,7 +115,10 @@ class Workspace:
         r = self.decide(asker, question, channel)
         if fetch and answer.live() and r["decision"] == "answer":
             draft = answer.draft_for(case_id, question, answer.passages(self.index, r))
+        page_text = r.get("text")
         r = answer.compose(self.index, r, question, case_id, draft)
+        if r.get("text") != page_text:
+            r["basis"] = page_text  # what the page said, to tell later whether it still does
         msg = {"id": f"M-{len(self.messages) + 1:03d}", "asker": asker, "channel": channel, "question": question, **r,
                "feedback": []}
         self.messages.append(msg)
@@ -201,6 +204,8 @@ class Workspace:
             (self.help if public else self.index).add(doc)
             g["doc"] = doc["id"]
             g["state"] = "published"
+            g["told"] = [] if public else [{"user": u} for u in sorted({a["asker"] for a in g["asks"]})
+                                           if u in self.users and engine.can_read(self.index, self.users[u]["groups"], doc["id"])]
         elif action == "retract":
             ix = self.help if g["kind"] == "help center gap" else self.index
             ix.docs.pop(g["doc"], None)
@@ -311,6 +316,43 @@ class Workspace:
                 else:
                     over.setdefault(r["drop"]["doc"], []).append(r["drop"]["sentence"])
         self.index.overruled, self.index.both_right = over, both
+
+    # people who were told something that turned out wrong ---------------
+    def corrections(self):
+        return corrections.find(self.index, self.messages, self.gaps, self.rulings, self.users, self.channels)
+
+    def may_correct(self, user, c):
+        """The person who made the decision, or a knowledge admin who can read what it was about."""
+        if c["kind"] == "answer":
+            return user == self.gap(c["id"])["owner"] or self.is_admin(user)
+        reads = all(engine.can_read(self.index, self.users.get(user, {"groups": []})["groups"], c[d]) for d in ("doc", "old_doc") if c[d] in self.index.docs)
+        return reads and (user == self.rulings[c["id"]]["by"] or self.is_admin(user))
+
+    def correct(self, actor, cause):
+        """Everyone who was given the wrong answer gets one correction. Returns [(person, text)]; a second call finds nobody left."""
+        c = next((c for c in self.corrections() if c["id"] == cause), None)
+        if c is None or not self.may_correct(actor, c):  # one answer for both: the id names pages
+            raise Denied("there is no correction here for you to send")
+        owner = self.gap(cause)["owner"] if c["kind"] == "answer" else self.rulings[cause]["by"]
+        ask = self.users.get(owner, {"name": owner})["name"]
+        title = self.index.docs[c["doc"]]["title"] if c["doc"] else ""
+        sent = []
+        for p in c["people"]:
+            knows = p["reads"] and c["now"] is not None
+            note = {"text": c["sentence"] if knows else None, "chunks": [c["chunk"]] if knows or c["kind"] == "answer" else [],
+                    "was": c["was"], "now": c["now"] if knows else None, "by": actor, "ask": owner}
+            for i in p["ids"]:
+                m = next((m for m in self.messages if m["id"] == i), None)
+                if m is not None:
+                    m.setdefault("corrected", []).append(dict(note))
+                    self.touched.add(("messages", i))
+                else:
+                    g = self.gap(cause)
+                    g["told"] = [t for t in g["told"] if t["user"] != p["asker"]]
+                    self.touched.add(("gaps", cause))
+            sent.append((p, corrections.message(c, p, title, ask)))
+        self.log(actor, "correction sent", {"cause": cause, "people": len({p["asker"] for p in c["people"]})})
+        return sent
 
     # settings and permissions -----------------------------------------
     def set_setting(self, actor, key, value):

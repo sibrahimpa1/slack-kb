@@ -14,6 +14,10 @@ A company knowledge assistant. Staff ask in Slack and get an answer from the Con
 
 ![Two pages with different meal allowances, side by side](docs/screenshots/pages.png)
 
+**Answers that get corrected.** When a ruling goes against a page, or a published answer is withdrawn or rewritten, Lantern finds the people who were given the old answer. It shows who was told what and the message they would get, and one click sends it: in the channel where the answer was open, otherwise as a direct message. Each person gets it once, however often they asked. Someone who can't open the page that counts now learns only that the old answer is wrong and whom to ask.
+
+![Two people were told EUR 55, the page that counts says EUR 50](docs/screenshots/corrections.png)
+
 **Access you can check.** Pages are filtered by reader before ranking. In a channel, only pages everyone there can read are quoted openly; otherwise the asker gets a private reply. When a source opens a confidential page more widely, the change waits for the page's owner, who sees who would gain access and which past answers would change. Access taken away applies at once. Admins can trace what a question finds for someone else, and never learn of a page they may not know about.
 
 ![A salary file opened to the whole company, held for its owner](docs/screenshots/access.png)
@@ -22,7 +26,7 @@ A company knowledge assistant. Staff ask in Slack and get an answer from the Con
 
 ![A draft from a Slack thread with its readers and check](docs/screenshots/questions.png)
 
-**Website chat.** Customers are answered from published help articles only. Email addresses, card and phone numbers are removed before a message is stored or searched. Refunds, complaints, account questions and unanswered questions become one Zendesk ticket per conversation.
+**Website chat.** Customers are answered from published help articles only. Email addresses, card and phone numbers are removed before a message is stored or searched. Refunds, complaints, account questions and unanswered questions become one Zendesk ticket per conversation. What the customer writes later is added to it, opens it again if it was solved, and makes it urgent if it turns into a refund or a complaint.
 
 ![A refund request handed to a person](docs/screenshots/support.png)
 
@@ -55,6 +59,7 @@ curl localhost:8000/api/conflicts -H 'X-User: ana'
 | `engine.py` | BM25 search over the pages a reader may see; answer, name a restricted page, or ask someone |
 | `evidence.py` | which sentences contradict each other, which one counts, and confidence |
 | `sharing.py` | why someone can read a page, what a sharing change does, what waits for the owner |
+| `corrections.py` | which past answers a decision made wrong, and what each person is told |
 | `routing.py`, `publishing.py` | who to ask, the draft from a thread, the test before publishing |
 | `answer.py` | whether a model's draft may be shown: citations, numbers and links must come from the chosen page |
 | `support.py` | the website chat: redaction, handover, tickets |
@@ -70,6 +75,7 @@ curl localhost:8000/api/conflicts -H 'X-User: ana'
 - The Confluence, Drive, Notion, Zendesk and Slack clients are mocks; `slack_app.bolt_app` connects a real Slack app but hasn't been run in a real workspace. Outgoing webhooks have a real client (`PRODUCT_LIVE=1`).
 - The drafted replies in the demo are sample text written by hand, some wrong on purpose to show the checks. `LANTERN_LIVE=1` with an API key asks a model instead; that path is tested only with a stand-in.
 - Contradictions are found in figures (amounts, percentages, durations, times), not in opinions or wording.
+- Corrections follow decisions made in Lantern: rulings and published answers. The mock sources don't deliver edited page text, so an edit made in Confluence corrects nobody yet. What a customer was told on the website is not traced.
 - Search is by words and synonyms, in English. The directory, topics and people are in `corpus.py`; a real install would read them from your identity provider.
 
 MIT, see [LICENSE](LICENSE). Fernhill and everyone in it are made up.

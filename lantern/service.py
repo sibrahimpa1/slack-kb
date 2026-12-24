@@ -40,7 +40,7 @@ from .platform.auth import Forbidden, Roles
 from .platform.jobs import Jobs, Permanent
 from .platform.net import LiveWebhooks, check_url
 from .platform.store import Conflict, Store
-from .slack_app import Handler, mrkdwn
+from .slack_app import CHANNEL_IDS, Handler, mrkdwn
 from .workspace import Denied, Workspace
 
 MAX_QUESTION = 2000
@@ -515,10 +515,9 @@ class Service:
 
     def _tell_askers(self, ws, g):
         """The people who were told they'd get the answer get it, if they are among its readers."""
-        for u in sorted({a["asker"] for a in g["asks"]}):
-            if u in corpus.USERS and g["kind"] != "help center gap" and engine.can_read(ws.index, corpus.USERS[u]["groups"], g["doc"]):
-                self.jobs.enqueue("slack.dm", {"user": u, "text": f"You asked: {mrkdwn(g['question'])}\n{mrkdwn(g['answer'])}"},
-                                  key=f"answered:{g['id']}:{u}:{len(g['history'])}")
+        for u in (t["user"] for t in g["told"]):
+            self.jobs.enqueue("slack.dm", {"user": u, "text": f"You asked: {mrkdwn(g['question'])}\n{mrkdwn(g['answer'])}"},
+                              key=f"answered:{g['id']}:{u}:{len(g['history'])}")
 
     # ---------- answering a gap ----------
     def _gap_for(self, who, gap_id):
@@ -598,6 +597,37 @@ class Service:
         with self.tx() as ws:
             ws.undo_ruling(who, conflict_id)
             self.audit.record(who, "conflict.reopened", conflict_id, role=self.roles.user(who)["role"])
+
+    # ---------- people who were told something that turned out wrong ----------
+    def corrections(self, who):
+        """What this person may correct. Owners see how many people were told; admins see who and what they asked."""
+        self.roles.require(who, "question.ask")
+        ws = self.desk()
+        out = [c for c in ws.corrections() if ws.may_correct(who, c)]
+        for c in out:
+            c["total"] = len({p["asker"] for p in c["people"]})
+            if not self.roles.can(who, "gap.manage"):
+                c["people"] = [p for p in c["people"] if p["asker"] == who]
+        return out
+
+    def correct(self, who, cause):
+        """Send the corrections for one decision: in the channel where the answer was open, else in a direct message."""
+        self.roles.require(who, "question.ask")
+        with self.tx() as ws:
+            sent = ws.correct(who, cause)
+            for p, text in sent:
+                # one key per thing said to a person, so a job that runs twice is one message
+                key = f"correction:{cause}:{p['asker']}:{p['channel'] or 'dm'}:{ws.audit[-1]['seq']}:{int(self.s.clock())}"
+                if p["channel"]:
+                    channel = next(k for k, v in CHANNEL_IDS.items() if v == p["channel"])
+                    self.jobs.enqueue("slack.reply", {"method": "chat.postMessage", "payload": {
+                        "channel": channel, "text": f"<@{corpus.USERS[p['asker']]['slack']}> {mrkdwn(text)}"}}, key=key)
+                else:
+                    self.jobs.enqueue("slack.dm", {"user": p["asker"], "text": mrkdwn(text)}, key=key)
+            people = len({p["asker"] for p, _ in sent})
+            self.audit.record(who, "correction.sent", cause, {"people": people, "answers": sum(len(p["ids"]) for p, _ in sent)},
+                              role=self.roles.user(who)["role"])
+        return {"id": cause, "people": people}
 
     # ---------- who can read what, and why ----------
     def knows(self, who, doc_id):

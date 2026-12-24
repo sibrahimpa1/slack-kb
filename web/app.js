@@ -12,7 +12,7 @@
     as: "ruth", docs: copy(D.docs), msgs: D.messages.map(function (m, i) { return Object.assign(copy(m), { t: clock(i) }); }),
     gaps: copy(D.gaps), reviews: copy(D.reviews), held: {}, rulings: {}, published: [], audit: [],
     chats: copy(SV.conversations), tickets: copy(SV.tickets), service: copy(SV.settings),
-    answer: Object.assign({}, D.engine.defaults), jobs: copy(SV.jobs),
+    answer: Object.assign({}, D.engine.defaults), jobs: copy(SV.jobs), notes: [],
   };
   D.held.forEach(function (h) { S.held[h.doc] = copy(h); });
   var V = { pane: null, edit: {}, trace: { person: "maya", channel: "", q: "What is the salary band for an engineer L3?" }, why: {}, tryGroups: {}, filter: "", find: "", kind: null, all: false, last: null };
@@ -105,6 +105,19 @@
   function heldForMe() { return Object.keys(S.held).filter(function (d) { return S.held[d].state === "waiting" && mayShare(d); }); }
   function conflicts() { return ix.conflicts().filter(function (c) { return reads(c.keep.doc) && reads(c.drop.doc); }); }
   function maySettle(c) { return c.decider === S.as || admin(); }
+  function mayCorrect(c) {
+    if (c.kind === "answer") return gapById(c.id).owner === S.as || admin();
+    return reads(c.doc) && (!ix.docs[c.old_doc] || reads(c.old_doc)) && (S.rulings[c.id].by === S.as || admin());
+  }
+  function corrections() { return STAFF[S.as] ? K.corrections(ix, S.msgs, S.gaps, S.rulings, STAFF, CH).filter(mayCorrect) : []; }
+  function toldPeople(c) { return c.people.map(function (p) { return p.asker; }).filter(function (u, i, a) { return a.indexOf(u) === i; }); }
+  function askWhom(c) { return c.kind === "answer" ? gapById(c.id).owner : S.rulings[c.id].by; }
+  function toldIf(c, keep) {  // how many people a ruling for this side would have to be corrected
+    var r = {}, win = c.keep.doc === keep ? c.keep : c.drop;
+    r[c.id] = { both: false, keep: win, drop: win === c.keep ? c.drop : c.keep };
+    var f = K.corrections(ix, S.msgs, [], r, STAFF, CH)[0];
+    return f ? toldPeople(f).length : 0;
+  }
   function health(id) {
     var who = {}, answers = [];
     S.msgs.forEach(function (m) {
@@ -117,7 +130,7 @@
   }
   function pageIssues(d) { return S.reviews.some(function (r) { return r.doc === d.id && r.state === "open"; }); }
   function pagesTodo() {
-    return conflicts().filter(maySettle).length + S.reviews.filter(function (r) { return r.state === "open" && r.owner === S.as; }).length;
+    return conflicts().filter(maySettle).length + corrections().filter(function (c) { return c.kind === "ruling"; }).length + S.reviews.filter(function (r) { return r.state === "open" && r.owner === S.as; }).length;
   }
 
   function ask(q, channel) {
@@ -246,6 +259,7 @@
     var out = [];
     if (STAFF[S.as]) {
       heldForMe().forEach(function (d) { out.push(["key-round", "bad", title(d), source(ix.docs[d]) + " opened it to " + groups(S.held[d].added), "access/" + d, "Decide"]); });
+      corrections().forEach(function (c) { out.push(["message-circle-warning", "bad", n(toldPeople(c).length, "person was", "people were") + " told " + (c.was || "an answer that " + (c.now === null ? "was withdrawn" : "changed")), c.was ? "It is " + c.now + " now" : gapById(c.id).question, c.kind === "answer" ? "questions/" + c.id : "pages/" + c.doc, "Correct"]); });
       conflicts().filter(maySettle).forEach(function (c) { out.push(["scale", "warn", cap(c.keep.value) + " or " + c.drop.value, title(c.keep.doc) + " and " + title(c.drop.doc), "pages/" + c.keep.doc, "Compare"]); });
     }
     if (can("ticket.reply")) S.tickets.forEach(function (t) {
@@ -325,7 +339,7 @@
     var tries = ch ? { "ask-people-ops": ["How much are meals on business travel?", "What is the salary band for an engineer L3?"], "eng-help": ["How many approving reviews does a change to main need?", "Who gets production access?"], "sales-floor": ["Who approves a 15% discount on a deal?", "Can I give a multi-year price lock?"] }[ch] :
       ["How long do I have to submit receipts for expenses?", "How much annual leave do I get?"];
     return head("Chat", seg) +
-      '<div class="chatwrap' + (open ? " withpane" : "") + '"><section class="card flush chat"><div class="card-head"><span class="ico coin">' + icon(ch ? "hash" : "lock") + "</span><div><h2>" + esc(ch || "Direct message") + '</h2><p class="muted small">' + esc(ch ? CH[ch].topic : "Only you see this") + "</p></div>" + (ch ? '<div class="end">' + stack(CH[ch].members) + "</div>" : "") + '</div><div class="log" id="log" role="log" aria-label="Messages" tabindex="0">' + (ms.map(function (m) { return message(m, open); }).join("") || empty("Ask something to start.", "message-circle")) + "</div>" +
+      '<div class="chatwrap' + (open ? " withpane" : "") + '"><section class="card flush chat"><div class="card-head"><span class="ico coin">' + icon(ch ? "hash" : "lock") + "</span><div><h2>" + esc(ch || "Direct message") + '</h2><p class="muted small">' + esc(ch ? CH[ch].topic : "Only you see this") + "</p></div>" + (ch ? '<div class="end">' + stack(CH[ch].members) + "</div>" : "") + '</div><div class="log" id="log" role="log" aria-label="Messages" tabindex="0">' + (thread(ms, ch, open) || empty("Ask something to start.", "message-circle")) + "</div>" +
       '<div class="ask"><div class="tries">' + tries.map(function (q) { return btn(q, "try", { cls: "try", data: { q: q } }); }).join("") + '</div><form data-form="ask" data-ch="' + esc(ch || "") + '"><label class="vh" for="q">Question</label><input class="field" id="q" autocomplete="off" maxlength="2000" placeholder="' + (ch ? "Ask in #" + esc(ch) : "Ask Lantern") + '"><button class="btn primary" aria-label="Ask">' + icon("send-horizontal") + "<span>Ask</span></button></form></div></section>" + pane(open) + "</div>";
   }
   function shown(ms) {  // the source beside the thread: the one that was opened, else the latest answer's on a wide screen
@@ -340,7 +354,9 @@
     if (m.decision === "answer") {
       if (m.visibility === "ephemeral") tags += status("", "Only you see this", "lock");
       tags += status(conf === "high" ? "good" : conf === "low" ? "bad" : "warn", cap(conf) + " confidence", "gauge");
-      b = '<p class="ans">' + esc(m.text) + "</p>" + (m.conflict && ix.docs[m.conflict.other] ? '<p class="note warn">' + icon("scale") + "<span>" + esc(ruleText(m.conflict)) + (reads(m.conflict.other) ? ' <a href="#pages/' + esc(m.conflict.other) + '">Compare</a>' : "") + "</span></p>" : "") +
+      var fixes = m.corrected || [];
+      if (fixes.length) tags = status("warn", "Corrected", "history");
+      b = '<p class="ans' + (fixes.length ? " old" : "") + '">' + esc(m.text) + "</p>" + (m.conflict && !fixes.length && ix.docs[m.conflict.other] ? '<p class="note warn">' + icon("scale") + "<span>" + esc(ruleText(m.conflict)) + (reads(m.conflict.other) ? ' <a href="#pages/' + esc(m.conflict.other) + '">Compare</a>' : "") + "</span></p>" : "") +
         (m.stale ? '<p class="note warn">' + icon("clock-alert") + "<span>The page was due for review on " + esc(date((ix.docs[m.doc] || {}).review_by || NOW)) + ".</span></p>" : "") + '<div class="srcs">' + m.chunks.map(function (c) {
           var id = c.split("#")[0], d = ix.docs[id];
           if (!d) return '<span class="source gone">' + icon("archive") + "<span><b>Page withdrawn</b></span></span>";
@@ -361,6 +377,22 @@
       if (g && (admin() || g.owner === S.as) && g.state !== "published") b += '<div class="fb"><a class="btn sm" href="#questions/' + esc(g.id) + '">' + (thread.length ? "Turn into a page" : "Open question") + icon("arrow-right") + "</a></div>";
     }
     return '<article class="m">' + av(m.asker) + '<div><div class="who"><b>' + esc(name(m.asker)) + "</b><time>" + esc(m.t) + "</time></div><p>" + esc(m.question) + '</p></div></article><article class="m bot' + (open && m.chunks && has(m.chunks, open) ? " on" : "") + '"><span class="av lamp">' + LAMP + '</span><div class="reply"><div class="who"><b>Lantern</b>' + tags + "</div>" + b + "</div></article>";
+  }
+  function thread(ms, ch, open) {  // corrections stand where they were sent, after the messages that were there then
+    var notes = S.notes.filter(function (f) { return f.channel === (ch || null) && (ch || f.asker === S.as); }), at = 0, out = "";
+    ms.forEach(function (m) {
+      for (; at < notes.length && notes[at].after <= S.msgs.indexOf(m); at++) out += noteView(notes[at]);
+      out += message(m, open);
+    });
+    return out + notes.slice(at).map(noteView).join("");
+  }
+  function noteView(f) {
+    return '<article class="m bot note-m"><span class="av lamp">' + LAMP + '</span><div class="reply"><div class="who"><b>Lantern</b>' + status("warn", "Correction", "history") + "<time>Now</time></div><p>" + esc((f.channel ? name(f.asker) + ": " : "") + f.question) + "</p>" + fixView(f) + "</div></article>";
+  }
+  function fixView(f) {
+    var c = f.text && f.chunks[0], d = c && ix.docs[c.split("#")[0]];
+    return '<div class="fixed">' + (f.was && f.now ? swap(f) : "") + '<p class="ans">' + esc(f.text || (f.was ? cap(f.was) + " is no longer right. Ask " + name(f.ask) + "." : "This answer was withdrawn. " + name(f.ask) + " can tell you more.")) + "</p>" +
+      (d && reads(d.id) ? '<button type="button" class="source" data-act="pane" data-c="' + esc(c) + '">' + icon("file-text") + "<span><b>" + esc(d.title) + "</b><small>" + esc(source(d) + ", " + date(d.updated)) + "</small></span></button>" : "") + "</div>";
   }
   function threadView(thread, mark) {
     return '<div class="thread">' + thread.map(function (r, i) { var x = mark ? mark(r, i) : ["", ""]; return '<div class="tm ' + x[0] + '">' + av(r.by) + "<div><b>" + esc(name(r.by)) + "</b><p>" + esc(r.text) + "</p>" + x[1] + "</div></div>"; }).join("") + "</div>";
@@ -406,6 +438,7 @@
     var others = g.asks.map(function (a) { return a.question; }).filter(function (q, i, all) { return q !== g.question && all.indexOf(q) === i; });
     var h = '<section class="card title"><div class="tags">' + status(GS[g.state][0], GS[g.state][1]) + (openGap(g) ? status("", n(people(g).length, "person", "people") + " waiting", "users") : "") + "</div>" + '<h2 class="dt">' + esc(g.question) + "</h2>" + (others.length ? '<p class="muted">Also asked as: ' + esc(others.join(" / ")) + "</p>" : "") +
       facts([["Waiting", stack(people(g)) + esc(list(people(g).map(first)))], ["Owner", av(g.owner) + esc(name(g.owner))], g.due && openGap(g) && ["Moves on", esc(date(g.due))]]) + "</section>";
+    corrections().forEach(function (c) { if (c.id === g.id) h += correctionView(c); });
     if (g.state === "published") return h + card("badge-check", "Answer", '<p class="lead">' + esc(g.answer) + '</p><p class="muted">Readers: ' + esc(groups(pub ? ["public"] : g.groups)) + (g.override ? ". Published anyway by " + esc(name(g.override.by)) + ": " + esc(g.override.reason) : "") + '</p><div class="acts">' + (pub ? "" : '<a class="btn" href="#pages/' + esc(g.doc) + '">Open page</a>') + btn("Withdraw", "retract", { data: { g: g.id } }) + "</div>");
     if (g.state === "dismissed") return h + card("archive", "Dismissed", "<p>" + esc(g.reason || "") + "</p>" + (admin() ? '<div class="acts">' + btn("Reopen", "reopen", { data: { g: g.id } }) + "</div>" : ""));
     var write = card("pencil", "Answer", '<label class="vh" for="answer">Answer</label><textarea class="field" id="answer" data-g="' + esc(g.id) + '" rows="5" maxlength="5000" placeholder="Write the answer">' + esc(e.text) + "</textarea>" +
@@ -457,11 +490,21 @@
   }
   function conflictView(c) {
     function half(s) {
-      var d = ix.docs[s.doc], wins = c.settled && s === c.keep;
-      return '<div class="half' + (wins ? " wins" : "") + '"><div class="tags">' + (wins ? status("good", "Used in answers", "check") : status("", c.settled ? "Not used" : "Undecided")) + (d.review_by < NOW ? status("warn", "Past review") : "") + '</div><p class="val">' + esc(cap(s.value)) + "</p><p>" + esc(s.sentence) + '</p><div class="by">' + av(d.owner) + '<span><a href="#pages/' + esc(s.doc) + '">' + esc(d.title) + "</a><small>" + esc(name(d.owner) + ", " + date(d.updated)) + "</small></span></div>" + (maySettle(c) ? btn("Use " + s.value, "settle", { cls: "btn" + (wins ? " primary" : ""), data: { c: c.id, keep: s.doc } }) : "") + "</div>";
+      var d = ix.docs[s.doc], wins = c.settled && s === c.keep, told = toldIf(c, (s === c.keep ? c.drop : c.keep).doc);
+      return '<div class="half' + (wins ? " wins" : "") + '"><div class="tags">' + (wins ? status("good", "Used in answers", "check") : status("", c.settled ? "Not used" : "Undecided")) + (d.review_by < NOW ? status("warn", "Past review") : "") + '</div><p class="val">' + esc(cap(s.value)) + "</p><p>" + esc(s.sentence) + '</p><div class="by">' + av(d.owner) + '<span><a href="#pages/' + esc(s.doc) + '">' + esc(d.title) + "</a><small>" + esc(name(d.owner) + ", " + date(d.updated)) + "</small></span></div>" + (maySettle(c) && told ? '<p class="note warn">' + icon("message-circle-warning") + "<span>" + n(told, "person was", "people were") + " told this</span></p>" : "") + (maySettle(c) ? btn("Use " + s.value, "settle", { cls: "btn" + (wins ? " primary" : ""), data: { c: c.id, keep: s.doc } }) : "") + "</div>";
     }
     var t = c.topic ? TOPICS[c.topic].name.toLowerCase() : "this", why = c.rule === "owner" ? name(c.decider) + " is responsible for " + t + ", so that page counts." : c.rule === "in date" ? "The other page is past its review date." : "Answers show both until " + name(c.decider) + " decides.";
     return card("scale", "Pages disagree", '<div class="halves">' + half(c.keep) + '<span class="vs" aria-hidden="true">or</span>' + half(c.drop) + '</div><div class="acts between"><span class="muted">' + esc(why) + "</span>" + (maySettle(c) ? btn("Both are right", "settle", { cls: "btn ghost sm", data: { c: c.id, keep: "both" } }) : "") + "</div>");
+  }
+  function swap(c) { return c.was ? '<p class="swap"><s>' + esc(cap(c.was)) + "</s>" + icon("arrow-right") + "<b>" + esc(cap(c.now)) + "</b></p>" : ""; }
+  function correctionView(c) {
+    var who = toldPeople(c), p = c.people[0], see = admin(), text = K.correction(c, p, c.doc ? title(c.doc) : "", name(askWhom(c)));
+    var rows = see ? c.people.map(function (x) {
+      return "<div>" + av(x.asker) + '<div class="tx"><b>' + esc(name(x.asker)) + "</b><small>" + esc(x.question) + "</small></div>" + status("", x.channel || "Direct message", x.channel ? "hash" : "lock") + "</div>";
+    }).join("") : "";
+    return card("message-circle-warning", c.was ? "Told the old figure" : c.now === null ? "Told an answer that was withdrawn" : "Told the old answer",
+      '<div class="fix"><div class="told">' + swap(c) + (rows ? '<div class="list">' + rows + "</div>" : "") + '</div><div class="preview"><span class="av lamp">' + LAMP + '</span><p><b>Lantern</b>' + esc(see ? text : text.replace(/ to “.*”\n/, ": ")) + "</p></div></div>" +
+      '<div class="acts">' + btn("Correct " + (who.length === 1 && see ? first(who[0]) : n(who.length, "person", "people")), "correct", { cls: "btn primary", icon: "send-horizontal", data: { c: c.id } }) + "</div>", { cls: "alert", note: n(who.length, "person", "people") });
   }
   function reason(r) { return cap(r.reason.replace(/\d{4}-\d\d-\d\d/g, date).replace(/by (\w+)/g, function (x, u) { return U[u] ? "by " + first(u) : x; })); }
   function pageView(d, hit) {
@@ -475,6 +518,7 @@
       if ((r.keep.doc !== d.id && r.drop.doc !== d.id) || !reads(r.keep.doc) || !reads(r.drop.doc)) return;
       h += line("badge-check", "good", r.both ? title(r.keep.doc) + " and " + title(r.drop.doc) + " are both right" : r.keep.value + " counts, not " + r.drop.value + " from " + title(r.drop.doc), "Decided by " + name(r.by), r.by === S.as || admin() ? btn("Reopen", "unsettle", { cls: "btn sm", data: { c: k } }) : "");
     });
+    corrections().forEach(function (c) { if (c.kind === "ruling" && (c.doc === d.id || c.old_doc === d.id)) h += correctionView(c); });
     open.forEach(function (r) {
       h += line("clock-alert", "warn", reason(r), "Review for " + name(r.owner), boss ? btn("Still correct", "review", { cls: "btn sm primary", data: { r: r.id, ok: 1 } }) + btn("Fixed at the source", "review", { cls: "btn sm", data: { r: r.id, ok: "" } }) : "");
     });
@@ -705,6 +749,7 @@
         delete g.override;
         if (r.blockers.length) g.override = { by: S.as, reason: e.reason.trim() };
         if (pub) S.published = S.published.concat([doc]); else S.docs = S.docs.concat([doc]);
+        g.told = pub ? [] : people(g).filter(function (u) { return STAFF[u] && E.canRead({ docs: { x: doc } }, STAFF[u].groups, "x"); }).sort().map(function (u) { return { user: u }; });
         g.history.push(["published", S.as]);
         log("gap.publish", g.id, { readers: g.groups });
       });
@@ -728,6 +773,24 @@
         if (d.keep !== "both") addReview(l.doc, "says " + l.value + ", " + title(w.doc) + " says " + w.value);
         log("conflict.settled", c.id, { keep: d.keep });
       });
+    },
+    correct: function (d) {
+      var c = corrections().filter(function (x) { return x.id === d.c; })[0];
+      if (!c) return;
+      var by = askWhom(c), who = toldPeople(c);
+      c.people.forEach(function (p) {
+        var knows = p.reads && c.now !== null, fix = { text: knows ? c.sentence : null, chunks: knows || c.kind === "answer" ? [c.chunk] : [], was: c.was, now: knows ? c.now : null, by: S.as, ask: by };
+        S.notes.push(Object.assign({ asker: p.asker, channel: p.channel, question: p.question, after: S.msgs.length }, fix));
+        p.ids.forEach(function (id) {
+          var m = S.msgs.filter(function (x) { return x.id === id; })[0];
+          if (m) (m.corrected = m.corrected || []).push(fix);
+          else { var g = gapById(c.id); g.told = g.told.filter(function (t) { return t.user !== p.asker; }); }
+        });
+      });
+      log("correction.sent", c.id, { people: who.length });
+      undo = null;  // a message that was sent can't be taken back
+      toast((who.length === 1 && admin() ? first(who[0]) : cap(n(who.length, "person", "people"))) + (who.length === 1 ? " has" : " have") + " the correction");
+      render();
     },
     unsettle: function (d) { change("Reopened", function () { delete S.rulings[d.c]; log("conflict.reopened", d.c); }); },
     review: function (d) {

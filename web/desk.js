@@ -176,7 +176,57 @@
       if (disputes.length && !has(blockers, "contradicts")) warnings.push("disagrees");
       return { answers: answers, changed: changed, conflicts: disputes, leaks: found, blockers: blockers, warnings: warnings };
     }
-    return { confidential: confidential, readers: readers, assess: assess, impact: impact, explain: explain, trace: trace, candidates: candidates, pick: pick, draft: draft, page: page, check: check };
+    // ---- corrections.py ----
+    function told(m) { return m.corrected && m.corrected.length ? m.corrected[m.corrected.length - 1] : m; }
+    function restsOn(t, id) { return (t.chunks || []).some(function (c) { return c.split("#")[0] === id; }); }
+    function states(text, claim, other) {
+      var said = E.quantities(text || ""), lost = E.quantities(claim.sentence), kept = E.quantities(other.sentence);
+      function gives(q, k, v) { return (q[k] || []).some(function (y) { return y[0] === v; }); }
+      return Object.keys(lost).some(function (k) { return (said[k] || []).some(function (v) { return gives(lost, k, v[0]) && !gives(kept, k, v[0]); }); });
+    }
+    function toPeople(rows, doc, ix, users, channels) {
+      var out = {};
+      rows.forEach(function (r) {
+        if (!users[r.asker]) return;
+        var reads = doc === null || E.canRead(ix, users[r.asker].groups, doc);
+        var all = doc === null || (r.channel && channels[r.channel].members.every(function (m) { return E.canRead(ix, users[m].groups, doc); }));
+        var where = r.channel && r.open && all ? r.channel : null, k = r.asker + "|" + (where || "");
+        var p = out[k] = out[k] || { asker: r.asker, channel: where, reads: reads, ids: [] };
+        p.ids.push(r.id); p.question = r.question;
+      });
+      return Object.keys(out).map(function (k) { return out[k]; });
+    }
+    function corrections(ix, messages, gaps, rulings, users, channels) {
+      var answers = messages.filter(function (m) { return m.decision === "answer"; }), out = [];
+      function row(m) { return { id: m.id, asker: m.asker, channel: m.channel || null, open: m.visibility === "channel", question: m.question }; }
+      Object.keys(rulings).sort().forEach(function (id) {
+        var r = rulings[id], win = r.keep, lose = r.drop, page = ix.docs[win.doc];
+        if (r.both || !page || !page.sections.some(function (s) { return s[1].indexOf(win.sentence) >= 0; })) return;
+        var rows = answers.filter(function (m) { return restsOn(told(m), lose.doc) && states(told(m).text, lose, win); }).map(row);
+        if (rows.length) out.push({ id: id, kind: "ruling", doc: win.doc, chunk: win.chunk, was: lose.value, now: win.value, sentence: win.sentence, old_doc: lose.doc, people: toPeople(rows, win.doc, ix, users, channels) });
+      });
+      gaps.slice().sort(function (a, b) { return a.id < b.id ? -1 : 1; }).forEach(function (g) {
+        if (g.kind === "help center gap") return;
+        var id = "FAQ-" + g.id.slice(2), page = ix.docs[id] || null, now = page ? page.sections[0][1] : null;
+        function wrong(t) {
+          var said = t.basis || t.text; if (said === undefined) said = null;
+          return now === null ? said !== null : said === null || E.sentences(said).some(function (s) { return now.indexOf(s) < 0; });
+        }
+        var rows = answers.filter(function (m) { return restsOn(told(m), id) && wrong(told(m)); }).map(row);
+        if (now === null) (g.told || []).forEach(function (t) { rows.push({ id: g.id + ":" + t.user, asker: t.user, channel: null, open: false, question: g.question }); });
+        if (rows.length) out.push({ id: g.id, kind: "answer", doc: page ? id : null, chunk: id + "#1", was: null, now: now, sentence: now, old_doc: id, people: toPeople(rows, page ? id : null, ix, users, channels) });
+      });
+      return out;
+    }
+    function correction(c, p, title, ask) {
+      var lead = p.question === "(not stored)" ? "Correction: " : "Correction to “" + p.question + "”\n";
+      function cap(x) { return x.slice(0, 1).toUpperCase() + x.slice(1); }
+      if (c.now === null) return lead + "The answer you got has been withdrawn. " + ask + " can tell you more.";
+      if (!p.reads) return lead + (c.was === null ? "The answer you got" : cap(c.was)) + " is no longer right. Ask " + ask + ".";
+      if (c.kind === "ruling") return lead + cap(c.now) + ", not " + c.was + ".\n" + c.sentence + "\nSource: " + title;
+      return lead + c.now;
+    }
+    return { corrections: corrections, correction: correction, told: told, confidential: confidential, readers: readers, assess: assess, impact: impact, explain: explain, trace: trace, candidates: candidates, pick: pick, draft: draft, page: page, check: check };
   }
   if (typeof module !== "undefined" && module.exports) module.exports = { make: make };
   else root.LanternDesk = { make: make };

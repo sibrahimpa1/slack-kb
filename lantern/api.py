@@ -180,6 +180,14 @@ def make_app(svc=None):
         guard(svc.reopen, who, conflict_id)
         return {"reopened": conflict_id}
 
+    @app.get("/api/corrections")
+    def corrections(who: str = Depends(identity)):
+        return guard(svc.corrections, who)
+
+    @app.post("/api/corrections/{cause}/send")
+    def send_correction(cause: str, who: str = Depends(identity)):
+        return guard(svc.correct, who, cause)
+
     @app.get("/api/access/held")
     def held(who: str = Depends(identity)):
         return guard(svc.held, who)
