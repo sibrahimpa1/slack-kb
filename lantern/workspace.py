@@ -17,7 +17,7 @@ class Denied(Exception):
 GAP_FLOW = {
     "open": {"answer", "assign", "dismiss"},
     "assigned": {"answer", "assign", "dismiss"},
-    "answered": {"publish", "assign"},
+    "answered": {"answer", "publish", "assign", "dismiss"},
     "published": {"retract"},
     "dismissed": {"reopen"},
 }
@@ -146,8 +146,8 @@ class Workspace:
         self.touched.add(("messages", message_id))
         if kind == "not_helpful":
             self.add_gap(msg["question"], user, msg["channel"], msg.get("owner") or "ruth", "answer not helpful")
-        if kind == "outdated" and msg.get("doc"):
-            doc = self.index.docs[msg["doc"]]
+        doc = self.index.docs.get(msg.get("doc"))
+        if kind == "outdated" and doc:  # an answer that was withdrawn since has no page left to review
             self.add_review(doc["id"], doc["owner"], f"flagged outdated by {user}")
         self.log(user, "feedback", {"message": message_id, "kind": kind})
         return msg
@@ -194,6 +194,8 @@ class Workspace:
                 raise Denied(f"the check found a problem ({', '.join(found['blockers'])}); only a knowledge admin can publish anyway, with a reason")
             if found["blockers"]:
                 g["override"] = {"by": actor, "reason": why, "found": found["blockers"]}
+            else:
+                g.pop("override", None)  # it belonged to an earlier version of the answer
             public = g["kind"] == "help center gap"
             doc = publishing.page(g, g["answer"], ["public"] if public else g["groups"])
             (self.help if public else self.index).add(doc)
@@ -204,7 +206,12 @@ class Workspace:
             ix.docs.pop(g["doc"], None)
             self.apply_rulings()
             ix.build()
+            for r in self.reviews:
+                if r["doc"] == g["doc"] and r["state"] == "open":
+                    r.update(state="done", closed_by=actor, note="withdrawn")
+                    self.touched.add(("reviews", r["id"]))
             g.pop("doc")
+            g.pop("override", None)
             g["state"] = "answered"
         elif action == "dismiss":
             g["reason"] = str(kw.get("reason") or "")[:500]

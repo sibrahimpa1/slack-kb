@@ -225,6 +225,7 @@ class Service:
                     data = _plain(it)
                     if coll == "messages" and not self.s.setting("store_question_text"):
                         data["question"] = "(not stored)"
+                        self.ws.messages[self.ws.messages.index(it)] = data  # not in memory either; the caller keeps its copy
                     self.s.put(coll, it["id"], data, status=it[status])
                     ids.discard(it["id"])
                     if not ids:
@@ -318,14 +319,22 @@ class Service:
             r = self.adapters["zendesk"].call("create", key=p["session"], ticket=t)
             with self.tx():
                 if self.s.get("tickets", str(r["ticket"])) is None:  # a rerun must not wipe replies or reopen a solved ticket
+                    sent, conv = len(conv["turns"]), self.s.get("conversations", p["session"])
+                    t = support.ticket(p["session"], conv["turns"], conv["handoff"], conv.get("email"))
+                    for i in range(sent, len(conv["turns"])):  # written while Zendesk was creating the ticket
+                        if conv["turns"][i]["who"] == "customer":
+                            self._comment(r["ticket"], p["session"], i, conv["turns"][i]["clean"], t["priority"])
                     self.s.put("tickets", str(r["ticket"]), {"id": r["ticket"], **t, "replies": []}, status="open")
                     self.audit.record("system", "ticket.created", p["session"], {"ticket": r["ticket"], "priority": t["priority"]})
                     self.emit("ticket.created", {"ticket": r["ticket"], "priority": t["priority"], "reason": t.get("reason"), "session": p["session"]},
                               key=str(r["ticket"]))
                     if t["priority"] == "high":
-                        self.jobs.enqueue("slack.post", {"channel": self.s.setting("escalation_channel"), "ticket": r["ticket"],
-                                                         "text": f"Urgent ticket #{r['ticket']}: {mrkdwn(t['subject'])}"}, key=f"post:{r['ticket']}")
+                        self._post_urgent(r["ticket"], t["subject"])
             return r
+
+        @j.handler("ticket.comment")
+        def ticket_comment(p, job):
+            return self.adapters["zendesk"].call("comment", ticket=p["ticket"], text=p["text"], priority=p["priority"], status="open")
 
         @j.handler("ticket.reply")
         def ticket_reply(p, job):
@@ -379,7 +388,7 @@ class Service:
                     self._due(g, again=to is not None)
                     self.audit.record("system", "gap.escalated", g["id"], {"from": was, "to": to})
                     if to:
-                        self.jobs.enqueue("gap.notify", {"gap": g["id"], "owner": to, "question": g["question"]}, key=f"gap:{g['id']}:{to}")
+                        self.jobs.enqueue("gap.notify", {"gap": g["id"], "owner": to, "question": g["question"]}, key=f"gap:{g['id']}:{to}:{len(g['history'])}")
                         moved.append([g["id"], to])
             return {"moved": moved}
 
@@ -459,8 +468,11 @@ class Service:
             in_channel = m.get("visibility") == "channel" and who in ws.channels.get(m["channel"], {"members": ()})["members"]
             if m["asker"] != who and not in_channel and not self.roles.can(who, "gap.manage"):
                 raise Forbidden("you can react only to answers you could see")
-            before = len(m["feedback"])
+            before, gaps = len(m["feedback"]), len(ws.gaps)
             ws.feedback(message_id, who, kind)
+            for g in ws.gaps[gaps:]:  # the reader is told the owner gets it, so the owner gets it
+                self._due(g)
+                self.jobs.enqueue("gap.notify", {"gap": g["id"], "owner": g["owner"], "question": g["question"]}, key=f"gap:{g['id']}")
             if len(m["feedback"]) > before:
                 self.audit.record(who, "feedback", message_id, {"kind": kind}, role=self.roles.user(who)["role"])
         return {"message": message_id, "feedback": m["feedback"]}
@@ -472,19 +484,22 @@ class Service:
                 current = self._version("gaps", gap_id)
                 if expect_version is not None and int(expect_version) != current:
                     raise Conflict(f"gap {gap_id} changed (version {current}, you had {expect_version}); reload it")
-                doc_id = ws.gap(gap_id).get("doc")
+                doc_id, was = ws.gap(gap_id).get("doc"), (ws.gap(gap_id)["state"], ws.gap(gap_id)["owner"])
                 g = ws.move(gap_id, who, action, **kw)
                 if action in ("assign", "reopen"):
                     self._due(g)
-                if action == "assign":
-                    self.jobs.enqueue("gap.notify", {"gap": gap_id, "owner": g["owner"], "question": g["question"]}, key=f"gap:{gap_id}:{g['owner']}")
+                if action == "assign" and was != ("assigned", g["owner"]):  # a second click is not a second message
+                    self.jobs.enqueue("gap.notify", {"gap": gap_id, "owner": g["owner"], "question": g["question"]},
+                                      key=f"gap:{gap_id}:{g['owner']}:{len(g['history'])}")
                 if action == "retract":
                     self.s.delete("faq", doc_id)
                 if action == "publish":
                     doc = (ws.help if g["kind"] == "help center gap" else ws.index).docs[g["doc"]]
                     self.s.put("faq", doc["id"], _plain(doc), status="published")
                     self._tell_askers(ws, g)
-                    self.emit("gap.published", {"gap": gap_id, "doc": doc["id"], "title": doc["title"], "groups": doc["groups"], "owner": g["owner"]}, key=gap_id)
+                    times = sum(1 for h in g["history"] if h[0] == "published")  # a corrected answer is a new event
+                    self.emit("gap.published", {"gap": gap_id, "doc": doc["id"], "title": doc["title"], "groups": doc["groups"], "owner": g["owner"]},
+                              key=gap_id if times == 1 else f"{gap_id}:{times}")
                 self._save()
                 over = {"override": g["override"]} if action == "publish" and g.get("override") else {}
                 self.audit.record(who, f"gap.{action}", gap_id, {"state": g["state"], **over}, role=role)
@@ -724,14 +739,19 @@ class Service:
         conv = _clean(row) if row else {"id": session_id, "page": page, "email": email, "turns": [], "handoff": None}
         r = support.reply(self.help, text, reply_hours=self.s.setting("reply_target_hours"))
         conv["turns"].append({"who": "customer", "clean": r["clean"], "redacted": r["redacted"]})
-        if conv["handoff"] and r["kind"] not in ("close",):
+        added = conv["handoff"] and r["kind"] != "close"
+        if added:
+            if r.get("priority") == "high":
+                conv["handoff"].update(priority="high", reason=r["reason"])
             r = {**r, "kind": "handoff", "priority": conv["handoff"]["priority"], "reason": conv["handoff"]["reason"],
                  "gap": False,
-             "text": "I've added this to your ticket. Someone from support will reply by email."}
+                 "text": "I've added this to your ticket. Someone from support will reply by email."}
         conv["turns"].append({"who": "assistant", "kind": r["kind"], "text": r["text"], "article": r.get("article")})
         if r["kind"] == "handoff":
             conv["handoff"] = conv["handoff"] or {k: r[k] for k in ("priority", "reason")} | {"suggested": r.get("suggested", [])}
         self.s.put("conversations", session_id, conv, status=conv["handoff"] and "handed over" or "open")
+        if added:
+            self._add_to_ticket(session_id, conv)
         self.audit.record(f"visitor:{session_id}", "chat", session_id, {"kind": r["kind"], "redacted": r["redacted"],
                                                                          "article": r.get("article")}, role="Customer")
         if r["kind"] == "handoff":
@@ -739,6 +759,30 @@ class Service:
             if r.get("gap"):
                 self.ws.add_gap(r["clean"], f"visitor:{session_id}", "website chat", support.SUPPORT_LEAD, "help center gap")
         return r
+
+    def _add_to_ticket(self, session_id, conv):
+        """What the customer writes after the handover: into the ticket, which opens again if it was solved. A ticket that
+        isn't created yet gets the whole conversation when it is."""
+        row = next((t for t in self.s.list("tickets") if t["session"] == session_id), None)
+        if row is None:
+            return
+        t, at = _clean(row), len(conv["turns"]) - 2
+        full = support.ticket(session_id, conv["turns"], conv["handoff"], conv.get("email"))
+        urgent = full["priority"] == "high" and t["priority"] != "high"
+        t.update({k: full[k] for k in ("transcript", "priority", "reason", "tags")})
+        self.s.put("tickets", str(t["id"]), t, status="open")
+        self._comment(t["id"], session_id, at, conv["turns"][at]["clean"], t["priority"])
+        if row["_status"] in ("solved", "closed"):
+            self.audit.record("system", "ticket.reopened", f"ticket:{t['id']}", {"why": "the customer wrote again"})
+        if urgent:
+            self._post_urgent(t["id"], t["subject"])
+
+    def _comment(self, ticket_id, session_id, turn, text, priority):
+        self.jobs.enqueue("ticket.comment", {"ticket": ticket_id, "text": text, "priority": priority}, key=f"comment:{session_id}:{turn}")
+
+    def _post_urgent(self, ticket_id, subject):
+        self.jobs.enqueue("slack.post", {"channel": self.s.setting("escalation_channel"), "ticket": ticket_id,
+                                         "text": f"Urgent ticket #{ticket_id}: {mrkdwn(subject)}"}, key=f"post:{ticket_id}")
 
     def zendesk_event(self, timestamp, signature, body: bytes):
         """Zendesk's webhook when an agent solves a ticket: the conversation closes and the reply is kept.
@@ -775,6 +819,8 @@ class Service:
             row = self.s.get("tickets", str(ticket_id))
             if row is None:
                 raise KeyError(ticket_id)
+            if row["_status"] not in ("open", "pending"):  # a second click, or a colleague was faster
+                raise Denied(f"ticket {ticket_id} is already {row['_status']}")
             t = _clean(row)
             t["replies"].append({"by": who, "text": text})
             self.s.put("tickets", str(ticket_id), t, status="solved")

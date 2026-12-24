@@ -686,11 +686,11 @@
     react: function (d) {
       var m = S.msgs.filter(function (x) { return x.id === d.m; })[0], was = m.feedback.some(function (f) { return f[0] === S.as && f[1] === d.k; });
       if (was) return;
-      change({ helpful: "Noted", not_helpful: "Sent to " + first(m.owner), outdated: "Review task for " + first(m.owner) }[d.k], function () {
+      change({ helpful: "Noted", not_helpful: "Sent to " + first(m.owner), outdated: ix.docs[m.doc] ? "Review task for " + first(m.owner) : "Noted" }[d.k], function () {
         m = S.msgs.filter(function (x) { return x.id === d.m; })[0];
         m.feedback.push([S.as, d.k]);
         if (d.k === "not_helpful") addGap(m.question, S.as, m.channel, m.owner, "answer not helpful");
-        if (d.k === "outdated") addReview(m.doc, "flagged outdated by " + S.as);
+        if (d.k === "outdated" && ix.docs[m.doc]) addReview(m.doc, "flagged outdated by " + S.as);
         log("feedback", m.id, { kind: d.k });
       });
     },
@@ -702,6 +702,7 @@
         var pub = g.kind === "help center gap", doc = K.page(g, e.text.trim(), pub ? ["public"] : e.groups);
         g = gapById(d.g);
         Object.assign(g, { answer: e.text.trim(), groups: pub ? ["public"] : e.groups.slice(), answered_by: S.as, state: "published", doc: doc.id });
+        delete g.override;
         if (r.blockers.length) g.override = { by: S.as, reason: e.reason.trim() };
         if (pub) S.published = S.published.concat([doc]); else S.docs = S.docs.concat([doc]);
         g.history.push(["published", S.as]);
@@ -712,6 +713,7 @@
       change("Withdrawn", function () {
         var g = gapById(d.g), id = g.doc;
         S.docs = S.docs.filter(function (x) { return x.id !== id; }); S.published = S.published.filter(function (x) { return x.id !== id; });
+        S.reviews.forEach(function (r) { if (r.doc === id && r.state === "open") r.state = "done"; });
         g.state = "answered"; delete g.doc; delete g.override;
         log("gap.retract", g.id);
       });
@@ -752,7 +754,13 @@
   function visitor(id, text) {
     var c = S.chats.filter(function (x) { return x.id === id; })[0], r = SUP.reply(text, helpIx);
     c.turns.push({ who: "customer", clean: r.clean, redacted: r.redacted });
-    if (c.handoff && r.kind !== "close") r = Object.assign({}, r, { kind: "handoff", gap: false, text: "I've added this to your ticket. Someone from support will reply by email." });
+    var added = c.handoff && r.kind !== "close";
+    if (added) {
+      var tk = S.tickets.filter(function (t) { return t.session === id; })[0];
+      if (r.priority === "high") { c.handoff.priority = "high"; c.handoff.reason = r.reason; }
+      if (tk) Object.assign(tk, { priority: c.handoff.priority, reason: c.handoff.reason, status: "open" });
+    }
+    if (added) r = Object.assign({}, r, { kind: "handoff", gap: false, text: "I've added this to your ticket. Someone from support will reply by email." });
     c.turns.push({ who: "assistant", kind: r.kind, text: r.text, article: r.article });
     if (r.kind === "handoff" && !c.handoff) {
       c.handoff = { priority: r.priority, reason: r.reason };

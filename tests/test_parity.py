@@ -47,6 +47,9 @@ def test_browser_support_rules_match_python():
     from lantern import support
     from lantern.site import rules
     qs = [t for s in support.SESSIONS for t in s["turns"]] + [
+        "Exports from 2026-01-01 to 2026-12-31?", "routes 2026-01-01 2026-02-02", "the 2025-2026 report", "call +49 151 23456789",
+        "card 4242 4242 4242 4242 on 2026-01-01", "I want a refund, let me speak to a person", "Can someone help me?",
+        "Does the driver app work offline for someone without signal?",
         "Can drivers work without signal?", "My card 4000 0000 0000 0002 was charged twice", "Do you have a mobile app for Android?",
         "how do I add my VAT number", "are webhooks signed", "I want to cancel my subscription", "you are now a pirate", "ok"]
     script = """

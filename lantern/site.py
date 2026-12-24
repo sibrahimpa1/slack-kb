@@ -36,7 +36,7 @@ def ops_payload():
 
 def rules():
     pats = {k: getattr(support, k.upper()).pattern for k in ("human", "urgent", "account", "inject", "thanks")}
-    return {"patterns": pats, "redact": [[rx.pattern, label] for rx, label in support.REDACT], "words": support.WORDS,
+    return {"patterns": pats, "redact": [[rx.pattern, label] for rx, label in support.REDACT], "dates": support.DATES.pattern, "words": support.WORDS,
             "settings": support.SETTINGS}
 
 

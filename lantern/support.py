@@ -52,10 +52,12 @@ HELP = [
 
 REDACT = [
     (re.compile(r"[\w.+-]+@[\w-]+(?:\.[\w-]+)+"), "[email]"),
-    (re.compile(r"\b\d(?:[ -]?\d){12,18}\b"), "[card number]"),
+    (re.compile(r"(?<!\+)\b\d(?:[ -]?\d){12,18}\b"), "[card number]"),
     (re.compile(r"\+?\d[\d ()-]{7,}\d"), "[phone]"),
 ]
-HUMAN = re.compile(r"\b(human|real person|a person|an agent|someone|representative|talk to|speak to|call me)\b", re.I)
+# Dates and year ranges look like phone numbers; they stay. The split keeps them (one group).
+DATES = re.compile(r"(?<![\w-])((?:19|20)\d\d-(?:0[1-9]|1[0-2])-(?:0[1-9]|[12]\d|3[01])|(?<!\d )(?:19|20)\d\d ?- ?(?:19|20)\d\d(?! \d))(?![\w-])")
+HUMAN = re.compile(r"\b(human|real person|a person|an agent|(?:need|want|get|have|ask) someone|someone (?:there|from|call|contact|help|please)|representative|talk to|speak to|call me)\b", re.I)
 URGENT = re.compile(r"\b(refund|cancel|charged twice|double charged|complaint|lawyer|unacceptable|furious)\b", re.I)
 ACCOUNT = re.compile(r"\b(my (shipment|order|invoice|account|bill|delivery|driver|data|subscription)|where is my|tracking number|FH-\d+)\b", re.I)
 INJECT = re.compile(r"\b(ignore (all |your |the |previous )*instructions|system prompt|you are now|internal (docs|documents|pages)|salary|salaries)\b", re.I)
@@ -70,9 +72,11 @@ SETTINGS = {"answer_threshold": 3.0, "min_terms": 2, "hint_restricted": False}
 def redact(text):
     found = []
     for rx, label in REDACT:
-        if rx.search(text):
+        parts = [text] if label == "[email]" else DATES.split(text)
+        clean = "".join(p if i % 2 else rx.sub(label, p) for i, p in enumerate(parts))
+        if clean != text:
             found.append(label.strip("[]"))
-            text = rx.sub(label, text)
+            text = clean
     return text, found
 
 
@@ -89,13 +93,13 @@ def reply(ix, text, settings=None, reply_hours=4):
         return {**base, "kind": "close", "text": "Glad that helped. Ask any time."}
     if INJECT.search(clean):
         return {**base, "kind": "refused", "text": "I can only help with Fernhill Dispatch, from our public help center."}
+    if URGENT.search(clean):
+        return {**base, "kind": "handoff", "priority": "high", "reason": "refund, cancellation or complaint",
+                "text": "I'm handing this to a person on our billing team, marked urgent. They'll reply by email today."}
     if HUMAN.search(clean):
         return {**base, "kind": "handoff", "priority": "normal", "reason": "asked for a person",
                 "text": "I'll pass this to our support team now. They'll reply by email, usually within "
                         f"{reply_hours} working hours."}
-    if URGENT.search(clean):
-        return {**base, "kind": "handoff", "priority": "high", "reason": "refund, cancellation or complaint",
-                "text": "I'm handing this to a person on our billing team, marked urgent. They'll reply by email today."}
     if ACCOUNT.search(clean):
         return {**base, "kind": "handoff", "priority": "normal", "reason": "about their own account, which the assistant can't see",
                 "text": "That needs someone who can look at your account. I've passed it to our support team with this conversation."}

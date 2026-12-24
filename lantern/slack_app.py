@@ -14,7 +14,9 @@ from urllib.parse import parse_qs
 
 from . import corpus
 from .platform.access import same
+from .platform.auth import Forbidden
 
+HINT = "Ask me anything, for example: how many days of leave do I get?"
 MAX_AGE = 300  # seconds; Slack's guidance against replayed requests
 
 
@@ -151,16 +153,30 @@ class Handler:
             kept = self.ws.thread_reply(ev["channel"], ev["thread_ts"], user, text, ev.get("ts")) if text else None
             return 200, {"kept": kept["id"]} if kept else {}
         if ev["type"] == "message" and ev.get("channel_type") == "im":
-            msg = self.ws.ask(user, text)
+            msg, sorry = self.question(user, text)
+            if sorry:
+                return 200, {"method": "chat.postMessage", "channel": ev["channel"], "text": sorry}
             return 200, reply(self.ws, msg, ev["channel"])
         return 200, {}
+
+    def question(self, user, text, channel=None):
+        """(message, None), or (None, what to tell the person) when there is nothing to answer."""
+        if not text.strip():
+            return None, HINT
+        try:
+            return self.ws.ask(user, text, channel), None
+        except ValueError as e:  # too long: they hear why, and the job isn't tried again
+            return None, f"I can't take that one: {e}."
 
     def mention(self, user, text, ev):
         """An open answer needs the channel's member list. In a channel Lantern doesn't know, or one the directory
         says the asker isn't in, the answer is personal, so only the asker gets it."""
         channel = CHANNEL_IDS.get(ev["channel"])
         known = channel is not None and user in corpus.CHANNELS[channel]["members"]
-        msg = self.ws.ask(user, text, channel if known else None)
+        msg, sorry = self.question(user, text, channel if known else None)
+        if sorry:
+            return {"method": "chat.postEphemeral", "user": corpus.USERS[user]["slack"], "channel": ev["channel"], "text": sorry,
+                    "thread_ts": ev.get("ts")}
         if known and msg.get("gap") and ev.get("ts"):  # what people answer under the question is kept with it
             self.ws.link_thread(msg["gap"], ev["channel"], ev["ts"])
         out = reply(self.ws, msg, ev["channel"], private=not known)
@@ -171,9 +187,9 @@ class Handler:
         user = SLACK_TO_USER.get(form.get("user_id"))
         if not user:
             return 200, {"response_type": "ephemeral", "text": "I don't know who you are yet."}
-        if not form.get("text", "").strip():
-            return 200, {"response_type": "ephemeral", "text": "Ask me anything, for example: /ask how many days of leave do I get?"}
-        msg = self.ws.ask(user, form["text"])  # slash commands answer privately
+        msg, sorry = self.question(user, form.get("text", ""))  # slash commands answer privately
+        if sorry:
+            return 200, {"response_type": "ephemeral", "text": sorry}
         return 200, {"response_type": "ephemeral", "blocks": blocks(self.ws, msg)}
 
     def action(self, payload):
@@ -181,7 +197,10 @@ class Handler:
         act = (payload.get("actions") or [{}])[0]
         if not user or act.get("action_id") not in ("helpful", "not_helpful", "outdated"):
             return 200, {"response_type": "ephemeral", "text": "I can't record that."}
-        self.ws.feedback(act["value"], user, act["action_id"])
+        try:
+            self.ws.feedback(act.get("value"), user, act["action_id"])
+        except (KeyError, Forbidden):  # an answer that is gone, or one this person never saw
+            return 200, {"response_type": "ephemeral", "text": "I can't record that."}
         thanks = {"helpful": "Thanks, noted.", "not_helpful": "Thanks. I've sent this to the page owner to improve.",
                   "outdated": "Thanks. The page owner has a review task now."}[act["action_id"]]
         return 200, {"response_type": "ephemeral", "replace_original": False, "text": thanks}
