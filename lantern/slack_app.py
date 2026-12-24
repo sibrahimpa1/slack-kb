@@ -13,6 +13,7 @@ import time
 from urllib.parse import parse_qs
 
 from . import corpus
+from .platform.access import same
 
 MAX_AGE = 300  # seconds; Slack's guidance against replayed requests
 
@@ -29,7 +30,13 @@ def verify(secret, ts, body, signature, now=None):
             return False
     except (TypeError, ValueError):
         return False
-    return hmac.compare_digest(sign(secret, ts, body), signature or "")
+    return same(sign(secret, ts, body), signature)
+
+
+def mrkdwn(text):
+    """Slack reads <!channel>, <@U123> and <url|label> in message text. Pages and questions are data, so their
+    angle brackets are escaped: a page can't ping a channel or disguise a link."""
+    return str(text).replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
 
 
 SLACK_TO_USER = {u["slack"]: k for k, u in corpus.USERS.items()}
@@ -40,7 +47,7 @@ def source_line(ws, chunks):
     out = []
     for c in chunks:
         doc = ws.index.docs[c.split("#")[0]]
-        out.append(f"{doc['title']} ({corpus.SOURCES.get(doc['source'], {'name': 'Lantern'})['name']}, updated {doc['updated']})")
+        out.append(f"{mrkdwn(doc['title'])} ({corpus.SOURCES.get(doc['source'], {'name': 'Lantern'})['name']}, updated {doc['updated']})")
     return " · ".join(out)
 
 
@@ -48,7 +55,7 @@ def blocks(ws, msg):
     """The Block Kit payload for one assistant reply."""
     who = corpus.USERS
     if msg["decision"] == "answer":
-        text = msg["text"]
+        text = mrkdwn(msg["text"])
         b = [{"type": "section", "text": {"type": "mrkdwn", "text": text}},
              {"type": "context", "elements": [{"type": "mrkdwn", "text": "Sources: " + source_line(ws, msg["chunks"])}]}]
         if msg.get("stale"):
@@ -66,7 +73,7 @@ def blocks(ws, msg):
     if msg["decision"] == "restricted":
         doc = ws.index.docs[msg["doc"]]
         return [{"type": "section", "text": {"type": "mrkdwn", "text": (
-            f"There is a document on this, *{doc['title']}*, but it isn't shared with you, so I can't use it. "
+            f"There is a document on this, *{mrkdwn(doc['title'])}*, but it isn't shared with you, so I can't use it. "
             f"{who[msg['owner']]['name']} owns it and can tell you what you're able to know.")}}]
     if msg.get("gap_merged"):
         g = ws.gap(msg["gap"]) if hasattr(ws, "gap") else None
@@ -79,19 +86,22 @@ def blocks(ws, msg):
         "and the answer will be added so the next person gets it straight away.")}}]
 
 
-def reply(ws, msg, channel_id):
-    payload = {"channel": channel_id, "blocks": blocks(ws, msg), "text": msg.get("text") or "Lantern reply"}
-    if msg["visibility"] == "ephemeral":
+def reply(ws, msg, channel_id, private=False):
+    """private: send it to the asker alone, whatever was decided (a channel whose members we don't know)."""
+    payload = {"channel": channel_id, "blocks": blocks(ws, msg), "text": mrkdwn(msg.get("text") or "Lantern reply")}
+    if private or msg["visibility"] == "ephemeral":
         return {"method": "chat.postEphemeral", "user": corpus.USERS[msg["asker"]]["slack"], **payload}
     return {"method": "chat.postMessage", **payload}
 
 
 class Handler:
-    def __init__(self, ws, secret, once=None):
+    def __init__(self, ws, secret, once=None, defer=None):
         """once(event_id) -> True the first time an event is seen. The service passes one backed by the
-        database, so a retry after a restart is still answered once."""
+        database, so a retry after a restart is still answered once. defer(event_id, event) queues the work and lets
+        Slack have its answer at once; without it the event is handled here."""
         self.ws = ws
         self.secret = secret
+        self.defer = defer
         self.seen = set()
         self.once = once or self._once
 
@@ -102,7 +112,7 @@ class Handler:
         return True
 
     def handle(self, headers, body, now=None):
-        if not verify(self.secret, headers.get("X-Slack-Request-Timestamp"), body,
+        if not self.secret or not verify(self.secret, headers.get("X-Slack-Request-Timestamp"), body,
                       headers.get("X-Slack-Signature"), now):
             return 401, {"error": "bad signature"}
         if headers.get("Content-Type", "").startswith("application/x-www-form-urlencoded"):
@@ -117,7 +127,12 @@ class Handler:
             return 200, {}
         if not self.once(data["event_id"]):  # Slack retries; answer once
             return 200, {"duplicate": True}
-        ev = data["event"]
+        if self.defer:
+            self.defer(data["event_id"], data["event"])
+            return 200, {}
+        return self.event(data["event"])
+
+    def event(self, ev):
         if ev.get("bot_id"):
             return 200, {}
         user = SLACK_TO_USER.get(ev.get("user"))
@@ -125,15 +140,21 @@ class Handler:
             return 200, {"ignored": "unknown user"}
         text = " ".join(w for w in ev.get("text", "").split() if not w.startswith("<@"))
         if ev["type"] == "app_mention":
-            channel = CHANNEL_IDS.get(ev["channel"])
-            msg = self.ws.ask(user, text, channel)
-            out = reply(self.ws, msg, ev["channel"])
-            out["thread_ts"] = ev.get("ts")
-            return 200, out
+            return 200, self.mention(user, text, ev)
         if ev["type"] == "message" and ev.get("channel_type") == "im":
             msg = self.ws.ask(user, text)
             return 200, reply(self.ws, msg, ev["channel"])
         return 200, {}
+
+    def mention(self, user, text, ev):
+        """An open answer needs the channel's member list. In a channel Lantern doesn't know, or one the directory
+        says the asker isn't in, the answer is personal, so only the asker gets it."""
+        channel = CHANNEL_IDS.get(ev["channel"])
+        known = channel is not None and user in corpus.CHANNELS[channel]["members"]
+        msg = self.ws.ask(user, text, channel if known else None)
+        out = reply(self.ws, msg, ev["channel"], private=not known)
+        out["thread_ts"] = ev.get("ts")
+        return out
 
     def command(self, form):
         user = SLACK_TO_USER.get(form.get("user_id"))
@@ -145,8 +166,10 @@ class Handler:
         return 200, {"response_type": "ephemeral", "blocks": blocks(self.ws, msg)}
 
     def action(self, payload):
-        user = SLACK_TO_USER.get(payload["user"]["id"])
-        act = payload["actions"][0]
+        user = SLACK_TO_USER.get((payload.get("user") or {}).get("id"))
+        act = (payload.get("actions") or [{}])[0]
+        if not user or act.get("action_id") not in ("helpful", "not_helpful", "outdated"):
+            return 200, {"response_type": "ephemeral", "text": "I can't record that."}
         self.ws.feedback(act["value"], user, act["action_id"])
         thanks = {"helpful": "Thanks, noted.", "not_helpful": "Thanks. I've sent this to the page owner to improve.",
                   "outdated": "Thanks. The page owner has a review task now."}[act["action_id"]]
@@ -163,11 +186,11 @@ def bolt_app(ws):  # pragma: no cover - needs real Slack credentials
 
     @app.event("app_mention")
     def mention(event, client):
-        user = SLACK_TO_USER.get(event["user"])
-        msg = ws.ask(user, event["text"], CHANNEL_IDS.get(event["channel"]))
-        out = reply(ws, msg, event["channel"])
+        out = h.event({**event, "type": "app_mention"})[1]
+        if "method" not in out:  # a bot, or someone who isn't in the directory
+            return
         method = out.pop("method")
-        getattr(client, method.replace(".", "_"))(thread_ts=event.get("ts"), **out)
+        getattr(client, method.replace(".", "_"))(**out)
 
     @app.command("/ask")
     def ask(ack, command, respond):

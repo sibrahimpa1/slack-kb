@@ -1,0 +1,5 @@
+# What the container runs. Exact versions: change them on purpose, with the tests.
+fastapi==0.129.2
+uvicorn==0.39.0
+starlette==0.52.1
+pydantic==2.14.4

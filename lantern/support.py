@@ -80,7 +80,7 @@ def index():
     return engine.Index([dict(d) for d in HELP])
 
 
-def reply(ix, text, settings=None):
+def reply(ix, text, settings=None, reply_hours=4):
     """One customer message -> what the assistant does. Code decides; nothing here calls a model."""
     clean, removed = redact(text)
     base = {"clean": clean, "redacted": removed}
@@ -90,7 +90,8 @@ def reply(ix, text, settings=None):
         return {**base, "kind": "refused", "text": "I can only help with Fernhill Dispatch, from our public help center."}
     if HUMAN.search(clean):
         return {**base, "kind": "handoff", "priority": "normal", "reason": "asked for a person",
-                "text": "I'll pass this to our support team now. They'll reply by email, usually within 4 working hours."}
+                "text": "I'll pass this to our support team now. They'll reply by email, usually within "
+                        f"{reply_hours} working hours."}
     if URGENT.search(clean):
         return {**base, "kind": "handoff", "priority": "high", "reason": "refund, cancellation or complaint",
                 "text": "I'm handing this to a person on our billing team, marked urgent. They'll reply by email today."}

@@ -12,25 +12,36 @@ to storage, background jobs, roles, an audit log and the integrations:
     gap.published, ticket.created, page.flagged ──▶ webhook.deliver (signed, to the client's endpoints)
 
 Everything the knowledge desk knows (questions, feedback, gaps, page reviews, published answers and
-sharing changes) is stored and rebuilt on start, so a restart or a second process loses nothing.
+sharing changes) is stored. The API and the worker are separate processes with their own copy in memory, so
+every change runs in tx(): take the database's write lock, reload if the other process has committed since,
+change, store, queue the jobs that follow, commit. A crash or an error in the middle leaves none of it behind.
 """
 from __future__ import annotations
 
+import contextlib
 import csv
+import hashlib
+import hmac
 import io
 import json
 import logging
 import os
+import re
+import secrets
 import time
 
-from . import connectors, corpus, insights, support
-from .platform.access import ApiKeys, RateLimit, Webhooks, sign
-from .platform.adapters import Mock
+from . import answer, connectors, corpus, insights, support
+from .platform.access import ApiKeys, RateLimit, Webhooks, same, sign
+from .platform.adapters import Mock, pick
 from .platform.audit import Audit
 from .platform.auth import Forbidden, Roles
 from .platform.jobs import Jobs, Permanent
+from .platform.net import LiveWebhooks, check_url
 from .platform.store import Conflict, Store
+from .slack_app import Handler, mrkdwn
 from .workspace import Denied, Workspace
+
+MAX_QUESTION = 2000
 
 log = logging.getLogger("lantern")
 
@@ -59,11 +70,23 @@ ENV = {"confluence": ["CONFLUENCE_URL", "CONFLUENCE_TOKEN"], "drive": ["GOOGLE_S
        "slack": ["SLACK_BOT_TOKEN", "SLACK_SIGNING_SECRET"], "claude": ["ANTHROPIC_API_KEY"],
        "webhooks": ["LANTERN_WEBHOOK_SECRET"]}
 
+INTEGER_SETTINGS = {"sync_every_minutes": (5, 1440), "chat_per_minute": (1, 600), "health_min_feedback": (1, 50),
+                    "digest_hour": (0, 23), "digest_weekday": (0, 6), "reply_target_hours": (1, 168)}
+ANSWER_SETTINGS = ("answer_threshold", "min_terms", "hint_restricted")  # kept by the workspace
+TICKET_STATES = ("open", "pending", "solved", "closed")
+SESSION_ID = re.compile(r"[A-Za-z0-9_-]{1,64}")
+EMAIL = re.compile(r"[\w.+-]{1,64}@[\w-]+(?:\.[\w-]+)+")
+
 CHANNELS_THAT_EXIST = {"#support-escalations", "#support", "#people-ops"}
 
 
 def _clean(row):
     return {k: v for k, v in row.items() if not k.startswith("_")}
+
+
+def _cell(value):
+    """A spreadsheet runs a cell that starts with one of these as a formula; a leading quote makes it text."""
+    return "'" + value if isinstance(value, str) and value[:1] in ("=", "+", "-", "@", "\t", "\r") else value
 
 
 def _plain(obj):
@@ -120,8 +143,11 @@ class Slack(Mock):
 
 
 class Service:
-    def __init__(self, store=None):
+    def __init__(self, store=None, auth=None):
+        """auth "dev": the X-User header stands in for SSO and unset webhook secrets have known values. auth "keys":
+        only API keys, and an endpoint whose secret isn't set refuses everything."""
         self.s = store or Store()
+        dev = (auth or os.environ.get("LANTERN_AUTH") or "dev") != "keys"
         self.audit = Audit(self.s)
         self.jobs = Jobs(self.s, self.audit, base_delay=60)
         users = {k: {"name": u["name"], "role": "Knowledge admin" if k in corpus.ADMINS else "Employee"} for k, u in corpus.USERS.items()}
@@ -133,29 +159,33 @@ class Service:
         self.keys = ApiKeys(self.s, self.roles)
         self.limits = RateLimit(self.s.clock, per_minute=int(os.environ.get("LANTERN_RATE_PER_MINUTE") or 120))
         self.chat_limits = RateLimit(self.s.clock, per_minute=int(self.s.setting("chat_per_minute") or DEFAULT_SETTINGS["chat_per_minute"]))
-        self.webhooks = Webhooks(self.s, {
-            "zendesk": os.environ.get("ZENDESK_WEBHOOK_SECRET") or "dev-zendesk-secret",
-            "lantern": os.environ.get("LANTERN_WEBHOOK_SECRET") or "dev-webhook-secret",
-        }, schemes={"zendesk": "zendesk"})
-        self.slack_secret = os.environ.get("SLACK_SIGNING_SECRET") or "dev-slack-secret"
-        self.allow_user_header = os.environ.get("LANTERN_AUTH", "dev") != "keys"
+        env = {"zendesk": os.environ.get("ZENDESK_WEBHOOK_SECRET") or (dev and "dev-zendesk-secret"),
+               "lantern": os.environ.get("LANTERN_WEBHOOK_SECRET") or (dev and "dev-webhook-secret")}
+        self.webhooks = Webhooks(self.s, {k: v for k, v in env.items() if v}, schemes={"zendesk": "zendesk"})
+        self.slack_secret = os.environ.get("SLACK_SIGNING_SECRET") or ("dev-slack-secret" if dev else None)
+        self.allow_user_header = dev
         self.adapters = {
             "confluence": Mock("Confluence (HR, ENG, SALES)"), "drive": Mock("Google Drive (Finance, People, Leadership)"),
             "notion": Mock("Notion (Company handbook)"), "zendesk_guide": Mock("Zendesk Guide (help center)"),
             "zendesk": Tickets("Zendesk Support (tickets)"), "slack": Slack("Slack (bot and DMs)"), "claude": Mock("Claude drafts (replayed)"),
-            "webhooks": Outbound("Outgoing webhooks (your endpoints)"),
+            "webhooks": pick("Outgoing webhooks (your endpoints)", (), Outbound("Outgoing webhooks (your endpoints)"), LiveWebhooks),
         }
-        for k, v in DEFAULT_SETTINGS.items():
-            if self.s.setting(k) is None:
-                self.s.set_setting(k, v)
-        self._load()
+        self._stale = False
+        with self.s.tx():
+            for k, v in DEFAULT_SETTINGS.items():
+                if self.s.setting(k) is None:
+                    self.s.set_setting(k, v)
+            if self.s.setting("chat_secret") is None:
+                self.s.set_setting("chat_secret", secrets.token_hex(32))
+            self._load()
+            self._save()
         self._handlers()
 
     # ---------- the knowledge desk's state ----------
     def _load(self):
         """Rebuild the workspace from the database: published answers and sharing changes first (they change
         the index), then questions, gaps and review tasks. A fresh database keeps the workspace's defaults."""
-        ws = self.ws
+        ws, seen = Workspace(), self.s.data_version()
         for d in sorted(self.s.list("faq"), key=lambda r: r["id"]):
             ws.index.docs[d["id"]] = _clean(d)
         for row in self.s.list("sharing"):
@@ -163,29 +193,59 @@ class Service:
                 ws.index.docs[row["doc"]]["groups"] = list(row["groups"])
         ws.index.build()
         num = lambda r: int(r["id"].split("-")[1])  # noqa: E731
-        ws.messages = [_clean(r) for r in sorted(self.s.list("messages", limit=100000), key=num)]
-        stored = self.s.list("gaps", limit=100000)
+        ws.messages = [_clean(r) for r in sorted(self.s.list("messages"), key=num)]
+        stored = self.s.list("gaps")
         if stored:
             ws.gaps = [_clean(r) for r in sorted(stored, key=num)]
-        stored = self.s.list("reviews", limit=100000)
+        stored = self.s.list("reviews")
         if stored:
             ws.reviews = [_clean(r) for r in sorted(stored, key=num)]
+            ws.touched.clear()
         saved = self.s.setting("answer_settings")
         if saved:
             ws.settings.update(saved)
-        self._save()
+        self.ws, self._stale, self._seen = ws, False, seen
 
     def _save(self):
-        """Write every message, gap and review that changed since it was last stored."""
+        """Write the messages, gaps and reviews that changed since they were last stored."""
         for coll, items, status in (("messages", self.ws.messages, "decision"), ("gaps", self.ws.gaps, "state"),
                                     ("reviews", self.ws.reviews, "state")):
-            for it in items:
-                data = _plain(it)
-                if coll == "messages" and not self.s.setting("store_question_text"):
-                    data["question"] = "(not stored)"
-                row = self.s.get(coll, it["id"])
-                if row is None or _clean(row) != data:
+            ids = {i for c, i in self.ws.touched if c == coll}
+            for it in reversed(items) if ids else ():
+                if it["id"] in ids:
+                    data = _plain(it)
+                    if coll == "messages" and not self.s.setting("store_question_text"):
+                        data["question"] = "(not stored)"
                     self.s.put(coll, it["id"], data, status=it[status])
+                    ids.discard(it["id"])
+                    if not ids:
+                        break
+        self.ws.touched.clear()
+
+    @contextlib.contextmanager
+    def tx(self):
+        """One change to the knowledge desk: see the module's docstring. Nested calls join the outer one."""
+        with self.s.tx():
+            outer = self.s.depth == 1
+            if outer:
+                self._refresh()
+            try:
+                yield self.ws
+                if outer:
+                    self._save()
+            except BaseException:
+                self._stale = True  # what is in memory was rolled back in the database
+                raise
+
+    def _refresh(self):
+        if self._stale or self.s.data_version() != self._seen:
+            self._load()
+
+    def desk(self):
+        """The workspace for reading, up to date with what other processes stored."""
+        with self.s.lock:
+            self._refresh()
+            return self.ws
 
     def _version(self, coll, id):
         row = self.s.get(coll, id)
@@ -206,21 +266,23 @@ class Service:
             else:
                 r = connectors.sync(src)
                 res = {"docs": len(r["docs"]), "warnings": r["warnings"]}
-            self.s.put("sources", src, {"source": src, **res, "synced_at": self.s.clock()}, status="ok")
-            for w in res["warnings"]:
-                self.audit.record("system", "source.unmapped_sharing", w["doc"], {"source": src, "principals": w["principals"]})
-            self.jobs.enqueue("index.rebuild", {"after": src}, key=f"rebuild:{src}:{p.get('since')}")
+            with self.tx():
+                self.s.put("sources", src, {"source": src, **res, "synced_at": self.s.clock()}, status="ok")
+                for w in res["warnings"]:
+                    self.audit.record("system", "source.unmapped_sharing", w["doc"], {"source": src, "principals": w["principals"]})
+                self.jobs.enqueue("index.rebuild", {"after": src}, key=f"rebuild:{src}:{p.get('since')}")
             return res
 
         @j.handler("index.rebuild")
         def rebuild(p, job):
-            self.ws.index.build()
-            self.help.build()
+            with self.s.lock:
+                self.desk().index.build()
+                self.help.build()
             return {"chunks": len(self.ws.index.chunks), "help_chunks": len(self.help.chunks)}
 
         @j.handler("gap.notify")
         def notify(p, job):
-            self.adapters["slack"].call("dm", user=p["owner"], text=f"A question for you in Lantern: {p['question']}")
+            self.adapters["slack"].call("dm", user=p["owner"], text=f"A question for you in Lantern: {mrkdwn(p['question'])}")
             return {"dm": p["owner"]}
 
         @j.handler("ticket.create")
@@ -230,15 +292,30 @@ class Service:
                 raise Permanent(f"{p['session']} is gone")
             t = support.ticket(p["session"], conv["turns"], conv["handoff"], conv.get("email"))
             r = self.adapters["zendesk"].call("create", key=p["session"], ticket=t)
-            self.s.put("tickets", str(r["ticket"]), {"id": r["ticket"], **t, "replies": []}, status="open")
-            if not r["duplicate"]:
-                self.audit.record("system", "ticket.created", p["session"], {"ticket": r["ticket"], "priority": t["priority"]})
-                self.emit("ticket.created", {"ticket": r["ticket"], "priority": t["priority"], "reason": t.get("reason"), "session": p["session"]},
-                          key=str(r["ticket"]))
-            if t["priority"] == "high":
-                self.jobs.enqueue("slack.post", {"channel": self.s.setting("escalation_channel"), "ticket": r["ticket"],
-                                                 "text": f"Urgent ticket #{r['ticket']}: {t['subject']}"}, key=f"post:{r['ticket']}")
+            with self.tx():
+                if self.s.get("tickets", str(r["ticket"])) is None:  # a rerun must not wipe replies or reopen a solved ticket
+                    self.s.put("tickets", str(r["ticket"]), {"id": r["ticket"], **t, "replies": []}, status="open")
+                    self.audit.record("system", "ticket.created", p["session"], {"ticket": r["ticket"], "priority": t["priority"]})
+                    self.emit("ticket.created", {"ticket": r["ticket"], "priority": t["priority"], "reason": t.get("reason"), "session": p["session"]},
+                              key=str(r["ticket"]))
+                    if t["priority"] == "high":
+                        self.jobs.enqueue("slack.post", {"channel": self.s.setting("escalation_channel"), "ticket": r["ticket"],
+                                                         "text": f"Urgent ticket #{r['ticket']}: {mrkdwn(t['subject'])}"}, key=f"post:{r['ticket']}")
             return r
+
+        @j.handler("ticket.reply")
+        def ticket_reply(p, job):
+            return self.adapters["zendesk"].call("reply", ticket=p["ticket"], text=p["text"])
+
+        @j.handler("slack.event")
+        def slack_event(p, job):
+            """Answer one Slack event. The stored question carries the event id and the reply has it as its key, so a
+            worker that dies halfway and runs this again neither logs the question twice nor replies twice."""
+            _, out = Handler(self.slack_facade(event=p["event_id"]), None).event(p["event"])
+            method = out.pop("method", None)
+            if method:
+                self.jobs.enqueue("slack.reply", {"method": method, "payload": out}, key=f"slack.reply:{p['event_id']}")
+            return {"method": method}
 
         @j.handler("slack.post")
         def post(p, job):
@@ -250,16 +327,16 @@ class Service:
 
         @j.handler("health.scan")
         def scan(p, job):
-            rows = insights.page_health(self.ws.messages, self.ws.index.docs, {"min_feedback": self.s.setting("health_min_feedback")})
-            flagged = [r for r in rows if r["flagged"]]
-            for r in flagged:
-                t = self.ws.add_review(r["doc"], r["owner"], r["why"])
-                first = self.jobs.enqueue("slack.dm", {"user": r["owner"], "text": f"Lantern: people say {r['title']} isn't helping ({r['why']}). Review task {t['id']}."},
-                                          key=f"health:{r['doc']}:{p['day']}")
-                if not first["duplicate"]:
-                    self.audit.record("system", "page.flagged", r["doc"], {"why": r["why"], "review": t["id"], "evidence": [e["message"] for e in r["evidence"]]})
-                    self.emit("page.flagged", {"doc": r["doc"], "title": r["title"], "owner": r["owner"], "why": r["why"]}, key=f"{r['doc']}:{p['day']}")
-            self._save()
+            with self.tx() as ws:
+                rows = insights.page_health(ws.messages, ws.index.docs, {"min_feedback": self.s.setting("health_min_feedback")})
+                flagged = [r for r in rows if r["flagged"]]
+                for r in flagged:
+                    t = ws.add_review(r["doc"], r["owner"], r["why"])
+                    first = self.jobs.enqueue("slack.dm", {"user": r["owner"], "text": f"Lantern: people say {mrkdwn(r['title'])} isn't helping ({r['why']}). Review task {t['id']}."},
+                                              key=f"health:{r['doc']}:{p['day']}")
+                    if not first["duplicate"]:
+                        self.audit.record("system", "page.flagged", r["doc"], {"why": r["why"], "review": t["id"], "evidence": [e["message"] for e in r["evidence"]]})
+                        self.emit("page.flagged", {"doc": r["doc"], "title": r["title"], "owner": r["owner"], "why": r["why"]}, key=f"{r['doc']}:{p['day']}")
             return {"pages": len(rows), "flagged": [r["doc"] for r in flagged]}
 
         @j.handler("slack.dm")
@@ -268,23 +345,24 @@ class Service:
 
         @j.handler("digest.weekly")
         def weekly(p, job):
-            health = insights.page_health(self.ws.messages, self.ws.index.docs, {"min_feedback": self.s.setting("health_min_feedback")})
-            owners = sorted({g["owner"] for g in self.ws.gaps} | {r["owner"] for r in self.ws.reviews} | {h["owner"] for h in health})
+            health, ws = self.health(), self.desk()
+            owners = sorted({g["owner"] for g in ws.gaps} | {r["owner"] for r in ws.reviews} | {h["owner"] for h in health})
             sent = []
             for o in owners:
                 if o not in corpus.USERS and o != support.SUPPORT_LEAD:
                     continue
-                d = insights.digest(o, self.ws.gaps, self.ws.reviews, health, users=self.roles.users, week=p["week"])
+                d = insights.digest(o, ws.gaps, ws.reviews, health, users=self.roles.users, week=p["week"])
                 if d:
-                    self.s.put("digests", f"{p['week']}:{o}", d, status="queued")
-                    self.jobs.enqueue("digest.send", {"owner": o, "week": p["week"]}, key=f"digest:{o}:{p['week']}")
+                    with self.s.tx():
+                        if not self.jobs.enqueue("digest.send", {"owner": o, "week": p["week"]}, key=f"digest:{o}:{p['week']}")["duplicate"]:
+                            self.s.put("digests", f"{p['week']}:{o}", d, status="queued")
                     sent.append(o)
             return {"week": p["week"], "owners": sent}
 
         @j.handler("digest.send")
         def send_digest(p, job):
             d = self.s.get("digests", f"{p['week']}:{p['owner']}")
-            r = self.adapters["slack"].call("dm", user=p["owner"], text=d["text"])
+            r = self.adapters["slack"].call("dm", user=p["owner"], text=mrkdwn(d["text"]))
             self.s.put("digests", f"{p['week']}:{p['owner']}", _clean(d), status="sent")
             return r
 
@@ -299,77 +377,118 @@ class Service:
                 "X-Lantern-Event": p["event"], "X-Lantern-Timestamp": ts, "X-Lantern-Signature": sign(sub["secret"], ts, body)})
 
     # ---------- staff questions (Slack) ----------
-    def ask(self, who, question, channel=None, case_id=None):
+    def ask(self, who, question, channel=None, case_id=None, event=None, model=True):
+        """event: the Slack event this question came from. model=False quotes the page instead of waiting for a draft."""
         self.roles.require(who, "question.ask")
-        m = self.ws.ask(who, question, channel, case_id=case_id)
-        self._save()
-        self.audit.record(who, "question", m["id"], {"decision": m["decision"], "visibility": m["visibility"],
-                                                     "docs": sorted({c.split("#")[0] for c in m.get("chunks", [])}),
-                                                     "question": question if self.s.setting("store_question_text") else "(not stored)"},
-                          role=self.roles.user(who)["role"])
-        if m["decision"] == "unknown":
-            g = self.ws.gap(m["gap"])
-            if m.get("gap_merged"):  # same question as an open gap: no second DM, the owner sees the demand
-                self.audit.record("system", "gap.asked_again", g["id"], {"message": m["id"], "demand": insights.demand(g)})
-            else:
-                self.jobs.enqueue("gap.notify", {"gap": g["id"], "owner": g["owner"], "question": question}, key=f"gap:{g['id']}")
+        if not isinstance(question, str) or not question.strip():
+            raise ValueError("ask a question")
+        if len(question) > MAX_QUESTION:
+            raise ValueError(f"keep a question under {MAX_QUESTION} characters")
+        draft = None
+        if model and answer.live():  # the model is slow: ask it before taking the write lock, check its draft inside
+            with self.s.lock:
+                r = self.desk().decide(who, question, channel)
+                passages = answer.passages(self.ws.index, r) if r["decision"] == "answer" else None
+            draft = answer.draft_for(case_id, question, passages) if passages else None
+        with self.tx() as ws:
+            again = next((m for m in ws.messages if event and m.get("event") == event), None)
+            if again:
+                return again
+            m = ws.ask(who, question, channel, case_id=case_id, draft=draft, fetch=False)
+            if event:
+                m["event"] = event
+            self.audit.record(who, "question", m["id"], {"decision": m["decision"], "visibility": m["visibility"],
+                                                         "docs": sorted({c.split("#")[0] for c in m.get("chunks", [])}),
+                                                         "question": question if self.s.setting("store_question_text") else "(not stored)"},
+                              role=self.roles.user(who)["role"])
+            if m["decision"] == "unknown":
+                g = ws.gap(m["gap"])
+                if m.get("gap_merged"):  # same question as an open gap: no second DM, the owner sees the demand
+                    self.audit.record("system", "gap.asked_again", g["id"], {"message": m["id"], "demand": insights.demand(g)})
+                else:
+                    self.jobs.enqueue("gap.notify", {"gap": g["id"], "owner": g["owner"], "question": question}, key=f"gap:{g['id']}")
         return m
 
     def feedback(self, who, message_id, kind):
         self.roles.require(who, "question.ask")
-        m = next((x for x in self.ws.messages if x["id"] == message_id), None)
-        if m is None:
-            raise KeyError(message_id)
-        if m["asker"] != who and m.get("visibility") != "channel" and not self.roles.can(who, "gap.manage"):
-            raise Forbidden("you can react only to answers you could see")
-        before = len(m["feedback"])
-        self.ws.feedback(message_id, who, kind)
-        self._save()
-        if len(m["feedback"]) > before:
-            self.audit.record(who, "feedback", message_id, {"kind": kind}, role=self.roles.user(who)["role"])
+        with self.tx() as ws:
+            m = next((x for x in ws.messages if x["id"] == message_id), None)
+            if m is None:
+                raise KeyError(message_id)
+            in_channel = m.get("visibility") == "channel" and who in ws.channels.get(m["channel"], {"members": ()})["members"]
+            if m["asker"] != who and not in_channel and not self.roles.can(who, "gap.manage"):
+                raise Forbidden("you can react only to answers you could see")
+            before = len(m["feedback"])
+            ws.feedback(message_id, who, kind)
+            if len(m["feedback"]) > before:
+                self.audit.record(who, "feedback", message_id, {"kind": kind}, role=self.roles.user(who)["role"])
         return {"message": message_id, "feedback": m["feedback"]}
 
     def move_gap(self, who, gap_id, action, expect_version=None, **kw):
         role = self.roles.user(who)["role"]
-        current = self._version("gaps", gap_id)
-        if expect_version is not None and int(expect_version) != current:
-            raise Conflict(f"gap {gap_id} changed (version {current}, you had {expect_version}); reload it")
         try:
-            g = self.ws.move(gap_id, who, action, **kw)
-        except Denied as e:
+            with self.tx() as ws:
+                current = self._version("gaps", gap_id)
+                if expect_version is not None and int(expect_version) != current:
+                    raise Conflict(f"gap {gap_id} changed (version {current}, you had {expect_version}); reload it")
+                g = ws.move(gap_id, who, action, **kw)
+                if action == "publish":
+                    doc = ws.index.docs[g["doc"]]
+                    self.s.put("faq", doc["id"], _plain(doc), status="published")
+                    self.emit("gap.published", {"gap": gap_id, "doc": doc["id"], "title": doc["title"], "groups": doc["groups"], "owner": g["owner"]}, key=gap_id)
+                self._save()
+                self.audit.record(who, f"gap.{action}", gap_id, {"state": g["state"]}, role=role)
+                return dict(g, version=self._version("gaps", gap_id))
+        except Denied as e:  # recorded after the rollback, or the refusal would be undone with the change
             self.audit.record(who, "denied", gap_id, {"action": action, "why": str(e)}, role=role)
             raise
-        if action == "publish":
-            doc = self.ws.index.docs[g["doc"]]
-            self.s.put("faq", doc["id"], _plain(doc), status="published")
-            self.emit("gap.published", {"gap": gap_id, "doc": doc["id"], "title": doc["title"], "groups": doc["groups"], "owner": g["owner"]}, key=gap_id)
-        self._save()
-        self.audit.record(who, f"gap.{action}", gap_id, {"state": g["state"]}, role=role)
-        return dict(g, version=self._version("gaps", gap_id))
 
     def close_review(self, who, review_id, note=""):
         self.roles.require(who, "question.ask")
-        r = self.ws.close_review(review_id, who, note)
-        self._save()
-        self.audit.record(who, "review.done", review_id, {"doc": r["doc"]}, role=self.roles.user(who)["role"])
+        with self.tx() as ws:
+            r = ws.close_review(review_id, who, str(note)[:500])
+            self.audit.record(who, "review.done", review_id, {"doc": r["doc"]}, role=self.roles.user(who)["role"])
         return r
 
     def sharing_change(self, source, doc_id, groups):
         """A connector reports new sharing on a page (pushed or found by a sync). The next question uses it."""
-        if doc_id not in self.ws.index.docs:
-            raise KeyError(doc_id)
-        old = list(self.ws.index.docs[doc_id]["groups"])
-        self.ws.permission_change(source, doc_id, groups)
-        self.s.put("sharing", doc_id, {"doc": doc_id, "groups": list(groups), "source": source}, status="current")
-        self.audit.record(f"sync:{source}", "sharing.changed", doc_id, {"old": old, "new": list(groups)})
+        with self.tx() as ws:
+            if doc_id not in ws.index.docs:
+                raise KeyError(doc_id)
+            old = list(ws.index.docs[doc_id]["groups"])
+            ws.permission_change(source, doc_id, groups)
+            self.s.put("sharing", doc_id, {"doc": doc_id, "groups": list(groups), "source": source}, status="current")
+            self.audit.record(f"sync:{source}", "sharing.changed", doc_id, {"old": old, "new": list(groups)})
 
     # ---------- customers (website chat) ----------
+    def chat_token(self, session_id):
+        return hmac.new(self.s.setting("chat_secret").encode(), session_id.encode(), hashlib.sha256).hexdigest()
+
+    def chat(self, session_id, text, token=None, page="/", email=None):
+        """What the public endpoint calls. The first message of a conversation gets a token back; every later one
+        must carry it, so knowing or guessing an id doesn't let anyone write into another visitor's conversation."""
+        if not isinstance(session_id, str) or not SESSION_ID.fullmatch(session_id):
+            raise ValueError("a conversation id is up to 64 letters, digits, - or _")
+        if not isinstance(text, str) or not text.strip():
+            raise ValueError("write a message")
+        if email is not None and (not isinstance(email, str) or not EMAIL.fullmatch(email)):
+            raise ValueError("that doesn't look like an email address")
+        with self.tx():
+            if self.s.get("conversations", session_id) is not None and not same(self.chat_token(session_id), token):
+                raise Forbidden("this conversation belongs to someone else")
+            r = self.widget(session_id, text, str(page)[:200], email)
+        return dict(r, token=self.chat_token(session_id))
+
     def widget(self, session_id, text, page="/", email=None):
         if not self.s.setting("widget_enabled"):
             raise Denied("the website assistant is switched off")
+        with self.tx():
+            return self._widget(session_id, text, page, email)
+
+    def _widget(self, session_id, text, page, email):
         row = self.s.get("conversations", session_id)
         conv = _clean(row) if row else {"id": session_id, "page": page, "email": email, "turns": [], "handoff": None}
-        r = support.reply(self.help, text)
+        r = support.reply(self.help, text, reply_hours=self.s.setting("reply_target_hours"))
         conv["turns"].append({"who": "customer", "clean": r["clean"], "redacted": r["redacted"]})
         if conv["handoff"] and r["kind"] not in ("close",):
             r = {**r, "kind": "handoff", "priority": conv["handoff"]["priority"], "reason": conv["handoff"]["reason"],
@@ -385,7 +504,6 @@ class Service:
             self.jobs.enqueue("ticket.create", {"session": session_id}, key=f"ticket:{session_id}")
             if r.get("gap"):
                 self.ws.add_gap(r["clean"], f"visitor:{session_id}", "website chat", support.SUPPORT_LEAD, "help center gap")
-                self._save()
         return r
 
     def zendesk_event(self, timestamp, signature, body: bytes):
@@ -395,33 +513,40 @@ class Service:
             ev = json.loads(body or b"{}")
         except ValueError:
             ev = {}
-        outcome, reason = self.webhooks.check("zendesk", timestamp, signature, body, ev.get("id"))
-        if outcome != "accepted":
-            return {"outcome": outcome, "reason": reason}
-        row = self.s.get("tickets", str(ev.get("ticket")))
-        if row is None:
-            self.audit.record("system", "webhook.ignored", f"ticket:{ev.get('ticket')}", {"why": "unknown ticket"})
-            return {"outcome": "ignored", "reason": "unknown ticket"}
-        t = _clean(row)
-        if ev.get("comment"):
-            t["replies"].append({"by": ev.get("agent", "zendesk"), "text": ev["comment"], "via": "zendesk"})
-        self.s.put("tickets", str(t["id"]), t, status=ev.get("status", "solved"))
-        conv = self.s.get("conversations", t["session"])
-        if conv:
-            self.s.put("conversations", t["session"], _clean(conv), status="closed")
-        self.audit.record("system", "ticket.updated", f"ticket:{t['id']}", {"status": ev.get("status", "solved"), "via": "zendesk webhook"})
-        return {"outcome": "accepted", "ticket": t["id"]}
+        ev = ev if isinstance(ev, dict) else {}
+        with self.tx():  # the event id and what it changes are stored together, so a crash can't swallow an event
+            outcome, reason = self.webhooks.check("zendesk", timestamp, signature, body, ev.get("id"))
+            if outcome != "accepted":
+                return {"outcome": outcome, "reason": reason}
+            row, status = self.s.get("tickets", str(ev.get("ticket"))), ev.get("status", "solved")
+            if row is None or status not in TICKET_STATES:
+                why = "unknown ticket" if row is None else "unknown status"
+                self.audit.record("system", "webhook.ignored", f"ticket:{ev.get('ticket')}", {"why": why})
+                return {"outcome": "ignored", "reason": why}
+            t = _clean(row)
+            if ev.get("comment"):
+                t["replies"].append({"by": ev.get("agent", "zendesk"), "text": str(ev["comment"])[:5000], "via": "zendesk"})
+            self.s.put("tickets", str(t["id"]), t, status=status)
+            conv = self.s.get("conversations", t["session"])
+            if conv and status in ("solved", "closed"):
+                self.s.put("conversations", t["session"], _clean(conv), status="closed")
+            self.audit.record("system", "ticket.updated", f"ticket:{t['id']}", {"status": status, "via": "zendesk webhook"})
+            return {"outcome": "accepted", "ticket": t["id"]}
 
     def reply_ticket(self, who, ticket_id, text):
         self.roles.require(who, "ticket.reply")
-        row = self.s.get("tickets", str(ticket_id))
-        if row is None:
-            raise KeyError(ticket_id)
-        t = _clean(row)
-        t["replies"].append({"by": who, "text": text})
-        self.adapters["zendesk"].call("reply", ticket=ticket_id, text=text)
-        self.s.put("tickets", str(ticket_id), t, status="solved")
-        self.audit.record(who, "ticket.replied", f"ticket:{ticket_id}", {"chars": len(text)}, role=self.roles.user(who)["role"])
+        if not isinstance(text, str) or not text.strip() or len(text) > 5000:
+            raise ValueError("write a reply of up to 5000 characters")
+        with self.tx():
+            row = self.s.get("tickets", str(ticket_id))
+            if row is None:
+                raise KeyError(ticket_id)
+            t = _clean(row)
+            t["replies"].append({"by": who, "text": text})
+            self.s.put("tickets", str(ticket_id), t, status="solved")
+            # sent as a job, so an outage at Zendesk delays the reply instead of losing it
+            self.jobs.enqueue("ticket.reply", {"ticket": ticket_id, "text": text}, key=f"reply:{ticket_id}:{len(t['replies'])}")
+            self.audit.record(who, "ticket.replied", f"ticket:{ticket_id}", {"chars": len(text)}, role=self.roles.user(who)["role"])
         return t
 
     # ---------- admin ----------
@@ -430,7 +555,8 @@ class Service:
             self.roles.require(who, "sources.sync")
         out = [self.jobs.enqueue("source.sync", {"source": s, "since": since}, key=f"sync:{s}:{since}")
                for s in list(corpus.SOURCES) + ["zendesk_guide"]]
-        self.audit.record(who, "sources.sync", "all", {"since": since})
+        if not all(j["duplicate"] for j in out):  # the worker asks every few seconds; only a new sync is news
+            self.audit.record(who, "sources.sync", "all", {"since": since})
         return out
 
     def update_setting(self, who, key, value):
@@ -440,37 +566,70 @@ class Service:
         except Forbidden as e:
             self.audit.record(who, "denied", f"setting:{key}", {"why": str(e)}, role=role)
             raise
+        if key in ANSWER_SETTINGS:
+            with self.tx() as ws:
+                old = ws.settings[key]
+                ws.set_setting(who, key, value)
+                self.s.set_setting("answer_settings", {k: ws.settings[k] for k in ANSWER_SETTINGS})
+                self.audit.record(who, "settings.changed", key, {"old": old, "new": value}, role=role)
+            return
         if key not in DEFAULT_SETTINGS:
             raise KeyError(key)
-        if key in ("sync_every_minutes", "chat_per_minute", "health_min_feedback", "digest_hour", "digest_weekday", "reply_target_hours"):
-            limits = {"sync_every_minutes": (5, 1440), "chat_per_minute": (1, 600), "health_min_feedback": (1, 50),
-                      "digest_hour": (0, 23), "digest_weekday": (0, 6), "reply_target_hours": (1, 168)}[key]
-            if not isinstance(value, int) or not limits[0] <= value <= limits[1]:
-                raise ValueError(f"{key} must be a whole number from {limits[0]} to {limits[1]}")
+        if key in INTEGER_SETTINGS:
+            low, high = INTEGER_SETTINGS[key]
+            if isinstance(value, bool) or not isinstance(value, int) or not low <= value <= high:
+                raise ValueError(f"{key} must be a whole number from {low} to {high}")
+        elif key in ("widget_enabled", "store_question_text"):
+            if not isinstance(value, bool):
+                raise ValueError(f"{key} is true or false")
+        elif key == "escalation_channel":
+            if not isinstance(value, str) or not re.fullmatch(r"#[a-z0-9_-]{1,80}", value):
+                raise ValueError("a Slack channel looks like #support")
+        elif key == "ticket_system" and value != "zendesk":
+            raise ValueError("the only ticket system here is zendesk")
         old = self.s.setting(key)
         self.s.set_setting(key, value)
         if key == "chat_per_minute":
             self.chat_limits.per_minute = value
         self.audit.record(who, "settings.changed", key, {"old": old, "new": value}, role=role)
 
-    def slack_facade(self):
+    def settings(self):
+        return {**{k: self.s.setting(k) for k in DEFAULT_SETTINGS}, **{k: self.desk().settings[k] for k in ANSWER_SETTINGS}}
+
+    def slack_facade(self, event=None):
         """What slack_app.Handler needs, backed by the service, so Slack questions and button clicks are
         stored, audited and role-checked like any other."""
         svc = self
 
         class Facade:
-            index = svc.ws.index
+            @property
+            def index(self):
+                return svc.ws.index
 
             def gap(self, gap_id):
                 return svc.ws.gap(gap_id)
 
             def ask(self, user, text, channel=None):
-                return svc.ask(user, text, channel)
+                return svc.ask(user, text, channel, event=event, model=event is not None)  # /ask must answer within 3 s
 
             def feedback(self, message_id, user, kind):
                 svc.feedback(user, message_id, kind)
 
         return Facade()
+
+    def slack_event(self, headers, body):
+        """One signed request from Slack. An event is queued together with its id and answered by the worker, so Slack
+        gets its reply within its three seconds however long the answer takes. (status, response)"""
+        def defer(event_id, ev):
+            self.jobs.enqueue("slack.event", {"event": ev, "event_id": event_id}, key=f"slack.event:{event_id}")
+
+        h = Handler(self.slack_facade(), self.slack_secret, defer=defer,
+                    once=lambda eid: self.webhooks.once("slack", eid)[0] == "accepted")
+        with self.tx():
+            status, out = h.handle(headers, body, now=self.s.clock())
+            if status == 401:
+                self.webhooks._log("slack", None, "rejected", "bad signature")
+        return status, out
 
     def chat_allowed(self, session_id, client="anon"):
         """Seconds the website visitor must wait (0 = go). Limited per conversation and per client address."""
@@ -479,8 +638,7 @@ class Service:
     # ---------- outgoing webhooks ----------
     def subscribe(self, who, url, events):
         self.roles.require(who, "webhooks.manage")
-        if not url.startswith("https://"):
-            raise ValueError("webhook URLs must use https")
+        check_url(url)
         bad = [e for e in events if e not in EVENTS]
         if bad or not events:
             raise ValueError(f"unknown events {bad}; choose from {list(EVENTS)}")
@@ -548,11 +706,21 @@ class Service:
     def digest_preview(self, who, owner):
         if who != owner:
             self.roles.require(who, "gap.manage")
-        health = insights.page_health(self.ws.messages, self.ws.index.docs, {"min_feedback": self.s.setting("health_min_feedback")})
-        return insights.digest(owner, self.ws.gaps, self.ws.reviews, health, users=self.roles.users)
+        if owner not in self.roles.users:
+            raise KeyError(owner)
+        ws = self.desk()
+        return insights.digest(owner, ws.gaps, ws.reviews, self.health(), users=self.roles.users)
 
     def health(self):
-        return insights.page_health(self.ws.messages, self.ws.index.docs, {"min_feedback": self.s.setting("health_min_feedback")})
+        ws = self.desk()
+        return insights.page_health(ws.messages, ws.index.docs, {"min_feedback": self.s.setting("health_min_feedback")})
+
+    def page_health_for(self, who):
+        """Page health for one person: everything for a knowledge admin, their own pages for an owner. The evidence
+        quotes colleagues' questions and the list names pages, so nobody else sees either."""
+        self.roles.require(who, "question.ask")
+        rows = self.health()
+        return rows if self.roles.can(who, "gap.manage") else [r for r in rows if r["owner"] == who]
 
     # ---------- lists and exports ----------
     LISTS = {
@@ -572,7 +740,7 @@ class Service:
             self.roles.require(who, perm)
         elif not (self.roles.can(who, "question.ask") or self.roles.can(who, "audit.read")):
             self.roles.require(who, "question.ask")
-        rows = [dict(_clean(r), status=r["_status"], version=r["_version"]) for r in self.s.list(coll, limit=100000)]
+        rows = [dict(_clean(r), status=r["_status"], version=r["_version"]) for r in self.s.list(coll)]
         if what in ("gaps", "reviews") and not self.roles.can(who, "gap.manage") and self.roles.user(who)["role"] != "Auditor":
             rows = [r for r in rows if r["owner"] == who]  # owners see their own
         for k, v in filters.items():
@@ -613,7 +781,7 @@ class Service:
         w = csv.DictWriter(buf, fieldnames=cols[what], extrasaction="ignore")
         w.writeheader()
         for r in rows:
-            w.writerow({k: r.get(k, "") for k in cols[what]})
+            w.writerow({k: _cell(r.get(k, "")) for k in cols[what]})
         self.audit.record(who, "export", what, {k: v for k, v in filters.items() if v})
         return buf.getvalue()
 
@@ -631,7 +799,7 @@ class Service:
                 "gaps": [g for g in self.ws.gaps if g["kind"] == "help center gap"],
                 "schema_version": self.s.schema_version(), "keys": self.keys.list(), "subscriptions": self.subscriptions(),
                 "webhook_events": self.webhooks.recent(), "digests": [dict(_clean(r), status=r["_status"]) for r in self.s.list("digests")],
-                "health": self.health(), "deliveries": [c for c in self.adapters["webhooks"].calls]}
+                "health": self.health(), "deliveries": list(getattr(self.adapters["webhooks"], "calls", []))}
 
 
 def demo_run(path=":memory:"):
@@ -697,7 +865,7 @@ EXTRA_ASKS = [  # the same unanswered questions from other people: they join the
 
 def round2(svc, tick):
     from .platform.access import sign_zendesk
-    from .slack_app import Handler, sign as slack_sign
+    from .slack_app import sign as slack_sign
 
     # a client endpoint that hears about published answers, new tickets and flagged pages; it fails once
     hook = svc.subscribe("ruth", "https://hooks.fernhill.example/lantern", list(EVENTS))
@@ -732,10 +900,7 @@ def round2(svc, tick):
         "text": "<@U0LANTERN> can we deploy to production on Friday afternoon?"}})
     for _ in range(2):
         ts = str(int(svc.s.clock()))
-        h = Handler(svc.slack_facade(), svc.slack_secret, once=lambda eid: svc.webhooks.once("slack", eid)[0] == "accepted")
-        status, out = h.handle({"X-Slack-Request-Timestamp": ts, "X-Slack-Signature": slack_sign(svc.slack_secret, ts, body)}, body, now=svc.s.clock())
-        if out.get("method"):
-            svc.jobs.enqueue("slack.reply", {"method": out.pop("method"), "payload": out})
+        svc.slack_event({"X-Slack-Request-Timestamp": ts, "X-Slack-Signature": slack_sign(svc.slack_secret, ts, body)}, body)
         tick(5)
     # Zendesk: the agent solves the ticket; a forged copy and a replay do nothing
     if any(r["session"] == "W-104" for r in svc.s.list("tickets")):

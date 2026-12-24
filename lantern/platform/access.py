@@ -8,7 +8,14 @@ the same way, so a client's endpoint can check them."""
 import base64
 import hashlib
 import hmac
+import math
 import secrets
+import threading
+
+
+def same(expected, given):
+    """Constant-time comparison that also copes with a missing or non-ASCII header."""
+    return hmac.compare_digest(expected.encode(), str(given or "").encode("utf-8", "replace"))
 
 
 def _h(key):
@@ -42,13 +49,27 @@ class ApiKeys:
 
 
 class RateLimit:
-    """Token bucket: `per_minute` requests a minute per caller, with bursts up to the same number."""
+    """Token bucket: `per_minute` requests a minute per caller, with bursts up to the same number.
+    Full buckets carry no information, so they are dropped once there are many (a visitor picks its own id)."""
+    MAX_CALLERS = 5000
 
     def __init__(self, clock, per_minute=120):
-        self.clock, self.per_minute, self.buckets = clock, per_minute, {}
+        self.clock, self.per_minute, self.buckets, self.lock = clock, per_minute, {}, threading.Lock()
+
+    def _prune(self, now):
+        self.buckets = {k: v for k, v in self.buckets.items() if now - v[1] < 60}
+        if len(self.buckets) >= self.MAX_CALLERS:  # all recent: keep the newest half
+            keep = sorted(self.buckets.items(), key=lambda kv: kv[1][1])[-self.MAX_CALLERS // 2:]
+            self.buckets = dict(keep)
 
     def take(self, who):
+        with self.lock:
+            return self._take(who)
+
+    def _take(self, who):
         now = self.clock()
+        if who not in self.buckets and len(self.buckets) >= self.MAX_CALLERS:
+            self._prune(now)
         tokens, at = self.buckets.get(who, (float(self.per_minute), now))
         tokens = min(float(self.per_minute), tokens + (now - at) * self.per_minute / 60.0)
         if tokens < 1:
@@ -70,7 +91,12 @@ def sign_zendesk(secret, timestamp, body: bytes):
 def _epoch(timestamp):
     """Unix seconds, or Zendesk's ISO 8601 timestamp."""
     try:
-        return float(timestamp)
+        n = float(timestamp)
+        if not math.isfinite(n):  # "nan" would pass every age check
+            raise OverflowError
+        return n
+    except OverflowError:
+        raise ValueError("not a time")
     except (TypeError, ValueError):
         import datetime
         return datetime.datetime.fromisoformat(str(timestamp).replace("Z", "+00:00")).timestamp()
@@ -80,6 +106,7 @@ class Webhooks:
     """Incoming webhooks from several senders, each with its own secret and signing scheme
     ("lantern": hex HMAC over "<ts>.<body>"; "zendesk": Zendesk's base64 scheme)."""
     WINDOW = 300
+    KEEP = 2000
 
     def __init__(self, store, secrets_by_source, schemes=None):
         self.s, self.secrets, self.schemes = store, dict(secrets_by_source), dict(schemes or {})
@@ -90,6 +117,8 @@ class Webhooks:
 
     def _log(self, source, event_id, outcome, reason=None):
         self.s.x("INSERT INTO webhook_events (at, source, event_id, outcome, reason) VALUES (?,?,?,?,?)", (self.s.clock(), source, event_id, outcome, reason))
+        if outcome == "rejected":  # anyone can send rubbish: keep the recent refusals, not all of them
+            self.s.x("DELETE FROM webhook_events WHERE outcome='rejected' AND seq <= (SELECT MAX(seq) FROM webhook_events) - ?", (self.KEEP,))
 
     def check(self, source, timestamp, signature, body: bytes, event_id):
         """accepted, duplicate or rejected (with the reason). Only an accepted event should start work."""
@@ -104,7 +133,7 @@ class Webhooks:
         if abs(self.s.clock() - ts) > self.WINDOW:
             self._log(source, event_id, "rejected", "stale timestamp")
             return "rejected", "stale timestamp"
-        if not signature or not hmac.compare_digest(self.expected(source, timestamp, body), signature):
+        if not signature or not same(self.expected(source, timestamp, body), signature):
             self._log(source, event_id, "rejected", "bad signature")
             return "rejected", "bad signature"
         if not event_id:
@@ -114,11 +143,12 @@ class Webhooks:
 
     def once(self, source, event_id):
         """accepted the first time an event id is seen from a sender, duplicate after that (survives restarts)."""
-        if self.s.x("SELECT 1 FROM webhook_events WHERE source=? AND event_id=? AND outcome='accepted'", (source, event_id)).fetchone():
-            self._log(source, event_id, "duplicate")
-            return "duplicate", None
-        self._log(source, event_id, "accepted")
-        return "accepted", None
+        with self.s.tx():
+            if self.s.x("SELECT 1 FROM webhook_events WHERE source=? AND event_id=? AND outcome='accepted'", (source, event_id)).fetchone():
+                self._log(source, event_id, "duplicate")
+                return "duplicate", None
+            self._log(source, event_id, "accepted")
+            return "accepted", None
 
     def recent(self, limit=50):
         return [dict(r) for r in self.s.x("SELECT * FROM webhook_events ORDER BY seq DESC LIMIT ?", (limit,))]

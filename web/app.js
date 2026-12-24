@@ -113,16 +113,16 @@
     var out = {};
     S.msgs.forEach(function (m) {
       Array.from(new Set((m.chunks || []).map(function (c) { return c.split("#")[0]; }))).forEach(function (d) {
-        var p = out[d] = out[d] || { doc: d, answers: 0, helpful: 0, not_helpful: 0, outdated: 0, evidence: [] };
+        var p = out[d] = out[d] || { doc: d, answers: 0, helpful: 0, not_helpful: 0, outdated: 0, evidence: [], people: {} };
         p.answers++;
-        (m.feedback || []).forEach(function (f) { p[f[1]]++; if (f[1] !== "helpful") p.evidence.push({ message: m.id, by: f[0], kind: f[1], question: m.question }); });
+        (m.feedback || []).forEach(function (f) { p[f[1]]++; p.people[f[0]] = p.people[f[0]] || f[1] !== "helpful"; if (f[1] !== "helpful") p.evidence.push({ message: m.id, by: f[0], kind: f[1], question: m.question }); });
       });
     });
     return Object.keys(out).filter(function (d) { return ix.docs[d]; }).map(function (d) {
-      var p = out[d], doc = ix.docs[d], bad = p.not_helpful + p.outdated, reacted = bad + p.helpful;
+      var p = out[d], doc = ix.docs[d], who = Object.keys(p.people), reacted = who.length, bad = who.filter(function (x) { return p.people[x]; }).length;
       var flagged = reacted >= HC.min_feedback && bad / reacted >= HC.bad_share, stale = doc.review_by < now() && !doc.superseded_by;
       return Object.assign(p, { title: doc.title, owner: doc.owner, reacted: reacted, bad_share: reacted ? bad / reacted : 0, flagged: flagged, stale: stale,
-        why: flagged ? bad + " of " + reacted + " reactions say not helpful or outdated" : stale ? "past its review date" : "" });
+        why: flagged ? bad + " of " + reacted + " readers say not helpful or outdated" : stale ? "past its review date" : "" });
     }).sort(function (a, b) { return (b.flagged - a.flagged) || (b.stale - a.stale) || (b.bad_share - a.bad_share) || (b.answers - a.answers) || (a.doc < b.doc ? -1 : 1); });
   }
   function digestFor(owner, hs) {

@@ -4,7 +4,9 @@ or the admin console does goes through here, so the rules live in one place.
 """
 import copy
 
-from . import answer, corpus, engine, insights
+from . import answer, corpus, engine, insights, support
+
+MAX_ANSWER = 5000
 
 
 class Denied(Exception):
@@ -30,6 +32,7 @@ class Workspace:
         self.gaps = []
         self.reviews = []
         self.audit = []
+        self.touched = set()  # (collection, id) changed since the service last stored them
         self.clock = 0
         for d in self.index.docs.values():
             if d["review_by"] < corpus.NOW and not d.get("superseded_by"):
@@ -52,18 +55,23 @@ class Workspace:
         if r:
             if reason not in r["reason"]:
                 r["reason"] += f"; {reason}"
+                self.touched.add(("reviews", r["id"]))
             return r
         r = {"id": f"R-{len(self.reviews) + 1:02d}", "doc": doc_id, "owner": owner, "reason": reason, "state": "open"}
         self.reviews.append(r)
+        self.touched.add(("reviews", r["id"]))
         return r
 
     def close_review(self, review_id, actor, note=""):
-        r = next(x for x in self.reviews if x.get("id") == review_id)
+        r = next((x for x in self.reviews if x.get("id") == review_id), None)
+        if r is None:
+            raise KeyError(review_id)
         if r["state"] != "open":
             raise Denied(f"review {review_id} is already {r['state']}")
         if actor != r["owner"] and not self.is_admin(actor):
             raise Denied("only the page owner or a knowledge admin can close a review")
         r.update(state="done", closed_by=actor, note=note)
+        self.touched.add(("reviews", r["id"]))
         self.log(actor, "review done", {"review": review_id, "doc": r["doc"]})
         return r
 
@@ -76,21 +84,31 @@ class Workspace:
         if g:
             g["asks"].append(dict(ask, similarity=score))
             g["history"].append(("asked again", asker))
+            self.touched.add(("gaps", g["id"]))
             return g, True
         g = {"id": f"G-{len(self.gaps) + 1:02d}", "question": question, "asker": asker, "channel": channel, "owner": owner,
              "state": "open", "kind": kind, "history": [("open", asker)], "asks": [ask]}
         self.gaps.append(g)
+        self.touched.add(("gaps", g["id"]))
         return g, False
 
     # questions ---------------------------------------------------------
-    def ask(self, asker, question, channel=None, case_id=None):
+    def decide(self, asker, question, channel=None):
         if channel and asker not in self.channels[channel]["members"]:
             raise Denied(f"{asker} is not in #{channel}")
-        r = engine.ask(self.index, question, asker, channel, self.settings, self.users, self.channels)
-        r = answer.compose(self.index, r, question, case_id)
+        return engine.ask(self.index, question, asker, channel, self.settings, self.users, self.channels)
+
+    def ask(self, asker, question, channel=None, case_id=None, draft=None, fetch=True):
+        """draft: a model draft fetched beforehand (the service calls the model outside its transaction and passes
+        fetch=False). It is checked here against what the asker may read now."""
+        r = self.decide(asker, question, channel)
+        if fetch and answer.live() and r["decision"] == "answer":
+            draft = answer.draft_for(case_id, question, answer.passages(self.index, r))
+        r = answer.compose(self.index, r, question, case_id, draft)
         msg = {"id": f"M-{len(self.messages) + 1:03d}", "asker": asker, "channel": channel, "question": question, **r,
                "feedback": []}
         self.messages.append(msg)
+        self.touched.add(("messages", msg["id"]))
         if r["decision"] == "unknown":
             g, merged = self.add_gap(question, asker, channel, r["owner"], "no answer")
             msg["gap"], msg["gap_merged"] = g["id"], merged
@@ -113,6 +131,7 @@ class Workspace:
         if any(tuple(f) == (user, kind) for f in msg["feedback"]):
             return msg  # the same reaction twice counts once
         msg["feedback"].append((user, kind))
+        self.touched.add(("messages", message_id))
         if kind == "not_helpful":
             self.add_gap(msg["question"], user, msg["channel"], msg.get("owner") or "ruth", "answer not helpful")
         if kind == "outdated" and msg.get("doc"):
@@ -138,13 +157,20 @@ class Workspace:
         if action in ("answer", "publish") and not owner_or_admin:
             raise Denied("only the owner or a knowledge admin can do that")
         if action == "assign":
+            if kw.get("to") not in {*self.users, support.SUPPORT_LEAD}:
+                raise ValueError("assign it to someone in the directory")
             g["owner"] = kw["to"]
             g["state"] = "assigned"
         elif action == "answer":
-            if not kw.get("text", "").strip():
+            text, groups = kw.get("text"), kw.get("groups") or ["all_staff"]
+            if not isinstance(text, str) or not text.strip():
                 raise ValueError("an answer needs text")
-            g["answer"] = kw["text"].strip()
-            g["groups"] = kw.get("groups") or ["all_staff"]
+            if len(text) > MAX_ANSWER:
+                raise ValueError(f"keep an answer under {MAX_ANSWER} characters")
+            if not isinstance(groups, list) or not all(isinstance(x, str) and x in corpus.GROUPS for x in groups):
+                raise ValueError(f"readers must be groups from the directory: {', '.join(corpus.GROUPS)}")
+            g["answer"] = text.strip()
+            g["groups"] = groups
             g["state"] = "answered"
         elif action == "publish":
             doc_id = f"FAQ-{gap_id[2:]}"
@@ -156,11 +182,12 @@ class Workspace:
             g["doc"] = doc_id
             g["state"] = "published"
         elif action == "dismiss":
-            g["reason"] = kw.get("reason", "")
+            g["reason"] = str(kw.get("reason") or "")[:500]
             g["state"] = "dismissed"
         elif action == "reopen":
             g["state"] = "open"
         g["history"].append((g["state"], actor))
+        self.touched.add(("gaps", gap_id))
         self.log(actor, f"gap {action}", {"gap": gap_id, "state": g["state"]})
         return g
 
@@ -170,8 +197,15 @@ class Workspace:
             raise Denied("only a knowledge admin can change settings")
         if key not in self.settings:
             raise KeyError(key)
-        if key == "answer_threshold" and not (1.0 <= float(value) <= 12.0):
+        if key in ("hint_restricted", "log_question_text"):
+            if not isinstance(value, bool):
+                raise ValueError(f"{key} is true or false")
+        elif isinstance(value, bool) or not isinstance(value, (int, float)):
+            raise ValueError(f"{key} must be a number")
+        elif key == "answer_threshold" and not 1.0 <= value <= 12.0:
             raise ValueError("threshold must be between 1 and 12")
+        elif key == "min_terms" and value not in (1, 2, 3, 4, 5):
+            raise ValueError("min_terms must be a whole number from 1 to 5")
         old = self.settings[key]
         self.settings[key] = value
         self.log(actor, "setting", {"key": key, "old": old, "new": value})

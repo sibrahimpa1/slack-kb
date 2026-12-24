@@ -59,7 +59,7 @@ def test_migrations_run_once_and_in_order(tmp_path):
     old = Store(str(tmp_path / "old.db"))  # a round 1 database: tables but no migration history
     old.x("DROP TABLE migrations")
     old.x("DROP TABLE api_keys")
-    assert old.migrate() == [1, 2, 3] and old.schema_version() == 3
+    assert old.migrate() == [v for v, _ in MIGRATIONS] and old.schema_version() == MIGRATIONS[-1][0]
 
 
 def test_gap_actions_need_the_current_version():
@@ -104,7 +104,7 @@ def test_page_health_flags_pages_people_say_are_not_helping():
     from lantern import corpus
     docs = {d["id"]: d for d in corpus.DOCS}
     rows = {r["doc"]: r for r in insights.page_health(msgs, docs)}
-    assert rows["D-04"]["flagged"] and rows["D-04"]["why"] == "2 of 3 reactions say not helpful or outdated"
+    assert rows["D-04"]["flagged"] and rows["D-04"]["why"] == "2 of 3 readers say not helpful or outdated"
     assert {e["message"] for e in rows["D-04"]["evidence"]} == {"M-1", "M-2"}
     assert not rows["D-01"]["flagged"]  # one reaction is not enough to judge
 
@@ -200,8 +200,10 @@ def test_api_keys_roles_and_rate_limits(client, monkeypatch):
     assert c.get("/api/gaps", headers={"X-User": "ruth"}).status_code == 401
     svc.allow_user_header = True
     svc.update_setting("ruth", "chat_per_minute", 2)
-    codes = [c.post("/api/chat/W-555", json={"message": "How do I reset my password?"}).status_code for _ in range(3)]
-    assert codes == [200, 200, 429]
+    first = c.post("/api/chat/W-555", json={"message": "How do I reset my password?"})
+    mine = {"X-Chat-Token": first.json()["token"]}
+    codes = [c.post("/api/chat/W-555", json={"message": "How do I reset my password?"}, headers=mine).status_code for _ in range(2)]
+    assert [first.status_code, *codes] == [200, 200, 429]
 
 
 def test_api_lists_page_filter_and_scope(client):

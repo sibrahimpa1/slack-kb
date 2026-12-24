@@ -1,6 +1,7 @@
 """SQLite store. Ordered migrations, each applied once in its own transaction; the same SQL runs on Postgres with the
 types noted in schema comments. Records are JSON documents in typed collections, so each product
 keeps its own domain model and still gets history, search by status and a single backup file."""
+import contextlib
 import json
 import os
 import sqlite3
@@ -41,6 +42,9 @@ MIGRATIONS = [
     (3, [  # the knowledge desk's state lives in records; list views sort and page by time
         "CREATE INDEX IF NOT EXISTS records_updated ON records (collection, updated_at)",
     ]),
+    (4, [  # who is running a job and until when, so a job whose worker died is picked up again
+        "CREATE TABLE IF NOT EXISTS job_leases (job_id INTEGER PRIMARY KEY, token TEXT NOT NULL, until REAL NOT NULL)",
+    ]),
 ]
 SCHEMA_VERSION = MIGRATIONS[-1][0]
 
@@ -57,30 +61,53 @@ class Store:
         self.db = sqlite3.connect(path, check_same_thread=False, isolation_level=None)
         self.db.row_factory = sqlite3.Row
         if path != ":memory:":
-            self.db.execute("PRAGMA journal_mode=WAL")  # the API and the worker share one file
             self.db.execute("PRAGMA busy_timeout=5000")
+            self.db.execute("PRAGMA journal_mode=WAL")  # the API and the worker share one file
         self.lock = threading.RLock()
+        self.depth = 0
         self.migrate()
+
+    @contextlib.contextmanager
+    def tx(self):
+        """One write transaction across threads and processes. BEGIN IMMEDIATE takes the write lock before the first
+        read, so a read-then-write inside it can't lose another process's update. Nested calls join the outer one."""
+        with self.lock:
+            if self.depth:
+                self.depth += 1
+                try:
+                    yield self
+                finally:
+                    self.depth -= 1
+                return
+            self.db.execute("BEGIN IMMEDIATE")
+            self.depth = 1
+            try:
+                yield self
+            except BaseException:
+                self.db.execute("ROLLBACK")
+                raise
+            else:
+                self.db.execute("COMMIT")
+            finally:
+                self.depth = 0
+
+    def data_version(self):
+        """Changes when another connection (the worker, a second API process) commits to the same file."""
+        return self.x("PRAGMA data_version").fetchone()[0]
 
     def migrate(self):
         """Apply every migration newer than the database, in order, each in its own transaction."""
         with self.lock:
             self.db.execute("CREATE TABLE IF NOT EXISTS migrations (version INTEGER PRIMARY KEY, applied_at REAL NOT NULL)")
-            done = {r[0] for r in self.db.execute("SELECT version FROM migrations")}
             applied = []
             for version, statements in MIGRATIONS:
-                if version in done:
-                    continue
-                self.db.execute("BEGIN")
-                try:
+                with self.tx():  # checked inside the transaction: the API and the worker may start together
+                    if self.db.execute("SELECT 1 FROM migrations WHERE version=?", (version,)).fetchone():
+                        continue
                     for sql in statements:
                         self.db.execute(sql)
                     self.db.execute("INSERT INTO migrations VALUES (?,?)", (version, self.clock()))
-                    self.db.execute("COMMIT")
-                except Exception:
-                    self.db.execute("ROLLBACK")
-                    raise
-                applied.append(version)
+                    applied.append(version)
             return applied
 
     def schema_version(self):
@@ -93,7 +120,7 @@ class Store:
     # records
     def put(self, collection, id, data, status=None, expect_version=None):
         now = self.clock()
-        with self.lock:
+        with self.tx():
             row = self.db.execute("SELECT version FROM records WHERE collection=? AND id=?", (collection, id)).fetchone()
             if row is None:
                 self.db.execute("INSERT INTO records VALUES (?,?,?,?,1,?,?)", (collection, id, status, json.dumps(data), now, now))
@@ -108,11 +135,15 @@ class Store:
         row = self.x("SELECT * FROM records WHERE collection=? AND id=?", (collection, id)).fetchone()
         return None if row is None else dict(json.loads(row["data"]), _status=row["status"], _version=row["version"])
 
-    def list(self, collection, status=None, limit=500):
+    def delete(self, collection, id):
+        self.x("DELETE FROM records WHERE collection=? AND id=?", (collection, id))
+
+    def list(self, collection, status=None, limit=None):
+        """Every record by default: a silent cap here once meant a restart could drop published answers."""
         q, a = "SELECT * FROM records WHERE collection=?", [collection]
         if status:
             q, a = q + " AND status=?", a + [status]
-        rows = self.x(q + " ORDER BY created_at, id LIMIT ?", a + [limit]).fetchall()
+        rows = self.x(q + " ORDER BY created_at, id LIMIT ?", a + [-1 if limit is None else limit]).fetchall()
         return [dict(json.loads(r["data"]), _status=r["status"], _version=r["version"]) for r in rows]
 
     def counts(self, collection):

@@ -1,4 +1,4 @@
-"""python -m lantern demo | ask "<question>" --as maya [--in eng-help] | eval | site | worker [--once]"""
+"""python -m lantern demo | ask "<question>" --as maya [--in eng-help] | eval | site | worker [--once] | key --as ruth"""
 import argparse
 import json
 import sys
@@ -47,9 +47,12 @@ def ok(r):
 def worker(once=False, interval=5.0):
     """Runs next to the API on the same database: every pass asks the schedule what is due (source sync every
     sync_every_minutes, page health once a day, the digest once a week) and runs due jobs. The idempotency keys
-    make each piece run once per period however often the worker asks."""
+    make each piece run once per period however often the worker asks. SIGTERM or SIGINT ends it after the job in
+    hand; a pass that fails (a locked database, say) is logged and tried again."""
+    import logging
     import os
-    import time
+    import signal
+    import threading
 
     from .platform import logs
     from .platform.store import Store
@@ -57,13 +60,34 @@ def worker(once=False, interval=5.0):
 
     logs.setup(stream=sys.stdout)
     svc = Service(Store(os.environ.get("LANTERN_DB", "var/lantern.db")))
-    while True:
+    if once:
         svc.schedule()
         ran = svc.jobs.run_due()
-        if once:
-            print(json.dumps({"ran": len(ran), "jobs": svc.jobs.counts()}))
-            return 0
-        time.sleep(interval)
+        print(json.dumps({"ran": len(ran), "jobs": svc.jobs.counts()}))
+        return 0
+    stop = threading.Event()
+    for sig in (signal.SIGTERM, signal.SIGINT):
+        signal.signal(sig, lambda *_: stop.set())
+    while not stop.is_set():
+        try:
+            svc.schedule()
+            svc.jobs.run_due(stop=stop.is_set)
+        except Exception as e:  # noqa: BLE001 - keep the worker alive; the next pass starts clean
+            logging.getLogger("lantern").error("worker pass failed", extra={"ctx": {"error": f"{type(e).__name__}: {e}"}})
+        stop.wait(interval)
+    return 0
+
+
+def new_key(who, label):
+    """The first API key: with LANTERN_AUTH=keys nobody can call the API to make one."""
+    import os
+
+    from .platform.store import Store
+    from .service import Service
+
+    svc = Service(Store(os.environ.get("LANTERN_DB", "var/lantern.db")))
+    print(svc.create_key("ruth", who, label)["key"])
+    return 0
 
 
 def main(argv=None):
@@ -78,6 +102,9 @@ def main(argv=None):
     w = sub.add_parser("worker")
     w.add_argument("--once", action="store_true", help="one pass, then exit")
     w.add_argument("--interval", type=float, default=5.0, help="seconds between passes")
+    k = sub.add_parser("key", help="create an API key and print it once")
+    k.add_argument("--as", dest="who", required=True)
+    k.add_argument("--label", default="command line")
     s = sub.add_parser("site")
     s.add_argument("--out", default="site/index.html")
     args = p.parse_args(argv)
@@ -93,6 +120,8 @@ def main(argv=None):
         return 0 if ok(r) else 1
     if args.cmd == "worker":
         return worker(args.once, args.interval)
+    if args.cmd == "key":
+        return new_key(args.who, args.label)
     if args.cmd == "site":
         site.build(args.out)
         print(f"wrote {args.out}")

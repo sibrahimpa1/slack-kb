@@ -63,19 +63,18 @@ class Index:
         self.build()
 
     def build(self):
-        self.chunks = corpus.chunks(list(self.docs.values()))
-        self.tf = []
-        df = {}
-        for c in self.chunks:
+        chunks, tf, df = corpus.chunks(list(self.docs.values())), [], {}
+        for c in chunks:
             toks = tokenize(c["search"])
             counts = {}
             for t in toks:
                 counts[t] = counts.get(t, 0) + 1
-            self.tf.append((counts, len(toks)))
+            tf.append((counts, len(toks)))
             for t in counts:
                 df[t] = df.get(t, 0) + 1
-        n = len(self.chunks)
-        self.avgdl = sum(l for _, l in self.tf) / n
+        n = len(chunks)
+        self.chunks, self.tf = chunks, tf
+        self.avgdl = sum(l for _, l in tf) / n if n else 1.0
         self.idf = {t: math.log(1 + (n - f + 0.5) / (f + 0.5)) for t, f in df.items()}
 
     def score(self, q_terms, i):

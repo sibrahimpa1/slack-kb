@@ -59,16 +59,18 @@ def ranked_gaps(gaps):
 
 def page_health(messages, docs, settings=None):
     """Per page: answers given, reactions and a verdict. A page is flagged when enough people reacted and at
-    least half of the reactions say not helpful or outdated. Each flag lists the messages behind it."""
+    least half of them said not helpful or outdated. One person pressing two buttons is still one person, so
+    nobody can flag a page alone. Each flag lists the messages behind it."""
     cfg = {**HEALTH, **(settings or {})}
     out = {}
     for m in messages:
         doc_ids = sorted({c.split("#")[0] for c in m.get("chunks") or []})
         for d in doc_ids:
-            p = out.setdefault(d, {"doc": d, "answers": 0, "helpful": 0, "not_helpful": 0, "outdated": 0, "evidence": []})
+            p = out.setdefault(d, {"doc": d, "answers": 0, "helpful": 0, "not_helpful": 0, "outdated": 0, "evidence": [], "people": {}})
             p["answers"] += 1
             for who, kind in m.get("feedback") or []:
                 p[kind] += 1
+                p["people"][who] = p["people"].get(who, False) or kind != "helpful"
                 if kind != "helpful":
                     p["evidence"].append({"message": m["id"], "by": who, "kind": kind, "question": m["question"]})
     rows = []
@@ -76,13 +78,13 @@ def page_health(messages, docs, settings=None):
         doc = docs.get(d)
         if doc is None:
             continue
-        bad = p["not_helpful"] + p["outdated"]
-        reacted = bad + p["helpful"]
+        people = p.pop("people")
+        reacted, bad = len(people), sum(people.values())
         stale = doc.get("review_by", "9999") < corpus.NOW and not doc.get("superseded_by")
         flagged = reacted >= cfg["min_feedback"] and bad / reacted >= cfg["bad_share"]
         rows.append({**p, "title": doc["title"], "owner": doc["owner"], "stale": stale, "reacted": reacted,
                      "bad_share": round(bad / reacted, 2) if reacted else 0.0, "flagged": flagged,
-                     "why": (f"{bad} of {reacted} reactions say not helpful or outdated" if flagged else
+                     "why": (f"{bad} of {reacted} readers say not helpful or outdated" if flagged else
                              "past its review date" if stale else "")})
     return sorted(rows, key=lambda r: (not r["flagged"], not r["stale"], -r["bad_share"], -r["answers"], r["doc"]))
 
